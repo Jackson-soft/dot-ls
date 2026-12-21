@@ -53,7 +53,6 @@ jobs:
                       binary: dot-ls
                       archive_ext: tar.gz
                       cmake_preset: conan-release
-                      multi_config: false
                       timeout: 45
 
                     - os: macos-26
@@ -61,7 +60,6 @@ jobs:
                       binary: dot-ls
                       archive_ext: tar.gz
                       cmake_preset: conan-release
-                      multi_config: false
                       timeout: 45
 
                     - os: windows-latest
@@ -69,7 +67,6 @@ jobs:
                       binary: dot-ls.exe
                       archive_ext: zip
                       cmake_preset: conan-default
-                      multi_config: true
                       timeout: 60
 
         steps:
@@ -153,13 +150,14 @@ jobs:
 
             - name: Build
               run: |
-                  cmake --build --preset ${{ matrix.cmake_preset }} --parallel \
-                    ${{ matrix.multi_config && format('--config {0}', env.CMAKE_BUILD_TYPE) || '' }}
+                  # Conan 2 always names the build/test preset `conan-<build_type>`;
+                  # for multi-config generators (Windows) the preset carries
+                  # `configuration`, so no explicit --config is needed.
+                  cmake --build --preset conan-release --parallel
 
             - name: Test
               run: |
-                  ctest --preset ${{ matrix.cmake_preset }} --output-on-failure --parallel \
-                    ${{ matrix.multi_config && format('-C {0}', env.CMAKE_BUILD_TYPE) || '' }}
+                  ctest --preset conan-release --output-on-failure --parallel
 
             - name: Package & checksum
               run: |
