@@ -1,115 +1,226 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
-    tags: ["*.*.*"]
-  pull_request:
-    branches: [main]
+    push:
+        branches: [main]
+        tags: ["*.*.*"]
+        paths-ignore:
+            - "**.md"
+            - "LICENSE"
+            - ".gitignore"
+    pull_request:
+        branches: [main]
+        paths-ignore:
+            - "**.md"
+            - "LICENSE"
+            - ".gitignore"
+    workflow_dispatch:
 
-# Cancel redundant runs on the same branch / PR
+permissions:
+    contents: read
+
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+    group: ${{ github.workflow }}-${{ github.ref }}
+    cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+env:
+    CMAKE_BUILD_TYPE: Release
+    CPPSTD: "23"
 
 jobs:
-  # ── Build & Test (matrix) ────────────────────────────────────────────────────
-  build:
-    name: ${{ matrix.platform }}
-    runs-on: ${{ matrix.os }}
+    build:
+        name: ${{ matrix.platform }}
+        runs-on: ${{ matrix.os }}
+        timeout-minutes: ${{ matrix.timeout || 45 }}
+        # setup-ccache-action 默认 remove_stale_cache=true，需要 actions: write；
+        # checkout 需要 contents: read。
+        permissions:
+            contents: read
+            actions: write
 
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-26.04
-            platform: linux-x64
-            binary: dot-ls
-          - os: macos-latest
-            platform: darwin-arm64
-            binary: dot-ls
-          - os: windows-latest
-            platform: win-x64
-            binary: dot-ls.exe
+        # Every run step is bash on all three runners (Git Bash on Windows),
+        # so declare it once instead of repeating `shell: bash` per step.
+        defaults:
+            run:
+                shell: bash
 
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          submodules: true
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                    - os: ubuntu-latest
+                      platform: linux-x64
+                      binary: dot-ls
+                      archive_ext: tar.gz
+                      cmake_preset: conan-release
+                      conan_profile_args: ""
+                      multi_config: false
+                      timeout: 45
 
-      - name: Install Conan
-        shell: bash
-        run: |
-          pipx install conan
-          conan profile detect --force
+                    - os: macos-26
+                      platform: darwin-arm64
+                      binary: dot-ls
+                      archive_ext: tar.gz
+                      cmake_preset: conan-release
+                      conan_profile_args: ""
+                      multi_config: false
+                      timeout: 45
 
-      - name: Cache Conan packages
-        uses: actions/cache@v6
-        with:
-          path: ~/.conan2/p
-          key: conan-${{ matrix.platform }}-${{ hashFiles('conanfile.txt') }}
-          restore-keys: conan-${{ matrix.platform }}-
+                    - os: windows-latest
+                      platform: win-x64
+                      binary: dot-ls.exe
+                      archive_ext: zip
+                      cmake_preset: conan-default
+                      conan_profile_args: '-c tools.cmake.cmaketemplate:generator="Visual Studio 18 2026"'
+                      multi_config: true
+                      timeout: 60
 
-      - name: Install dependencies
-        shell: bash
-        run: |
-          args=(. -s compiler.cppstd=23 -s build_type=Release --build=missing --update)
-          conan install "${args[@]}"
+        steps:
+            - name: Checkout
+              uses: actions/checkout@v7
+              with:
+                  submodules: recursive
+                  # No git-history/version probing in the build; shallow is enough.
+                  fetch-depth: 1
 
-      - name: Configure
-        shell: bash
-        run: |
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            cmake --preset conan-default
-          else
-            cmake --preset conan-release
-          fi
+            - name: Setup ccache
+              uses: Chocobo1/setup-ccache-action@v1
+              with:
+                  windows_compile_environment: ${{ runner.os == 'Windows' && 'msvc' || '' }}
+                  ccache_options: |
+                      max_size=2G
+                      compiler_check=content
 
-      - name: Build
-        run: cmake --build --preset conan-release
+            - name: Install & detect Conan
+              id: conan
+              run: |
+                  set -euo pipefail
+                  export PATH="$HOME/.local/bin:$PATH"
 
-      - name: Test
-        run: ctest --preset conan-release --output-on-failure
+                  if ! command -v conan >/dev/null 2>&1; then
+                    pipx install conan
+                  fi
 
-      - name: Package binary
-        shell: bash
-        run: |
-          mkdir -p dist
-          cp build/Release/${{ matrix.binary }} dist/
-          cd dist
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            7z a "../dot-ls-${{ matrix.platform }}.zip" "${{ matrix.binary }}"
-          else
-            tar -czf "../dot-ls-${{ matrix.platform }}.tar.gz" "${{ matrix.binary }}"
-          fi
+                  conan --version
+                  version=$(conan --version | awk '{print $3}')
+                  echo "conan_version=$version" >> "$GITHUB_OUTPUT"
 
-      - name: Upload artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: dot-ls-${{ matrix.platform }}
-          path: |
-            dot-ls-${{ matrix.platform }}.tar.gz
-            dot-ls-${{ matrix.platform }}.zip
-          overwrite: true
+                  conan profile detect --force
+                  conan profile show
 
-  # ── Release (runs once after all builds pass) ───────────────────────────────
-  release:
-    if: github.ref_type == 'tag'
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Download all artifacts
-        uses: actions/download-artifact@v7
-        with:
-          path: artifacts
-          merge-multiple: true
+            - name: Cache Conan packages
+              uses: actions/cache@v6
+              with:
+                  path: |
+                      ~/.conan2/p
+                      !~/.conan2/p/b
+                  key: >-
+                      conan2-${{ matrix.platform }}-cpp${{ env.CPPSTD }}-conan${{ steps.conan.outputs.conan_version }}-${{ hashFiles('conanfile.txt') }}
+                  restore-keys: |
+                      conan2-${{ matrix.platform }}-cpp${{ env.CPPSTD }}-conan${{ steps.conan.outputs.conan_version }}-
+                      conan2-${{ matrix.platform }}-cpp${{ env.CPPSTD }}-
+                      conan2-${{ matrix.platform }}-
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v3
-        with:
-          files: |
-            artifacts/dot-ls-*.tar.gz
-            artifacts/dot-ls-*.zip
-          generate_release_notes: true
+            - name: Install dependencies
+              run: |
+                  set -euo pipefail
+                  export PATH="$HOME/.local/bin:$PATH"
+
+                  conan install . \
+                    ${{ matrix.conan_profile_args }} \
+                    -s compiler.cppstd=${{ env.CPPSTD }} \
+                    -s build_type=${{ env.CMAKE_BUILD_TYPE }} \
+                    --build=missing
+
+            - name: Configure
+              run: cmake --preset ${{ matrix.cmake_preset }}
+
+            - name: Build
+              run: |
+                  cmake --build --preset ${{ matrix.cmake_preset }} --parallel \
+                    ${{ matrix.multi_config && format('--config {0}', env.CMAKE_BUILD_TYPE) || '' }}
+
+            - name: Test
+              run: |
+                  ctest --preset ${{ matrix.cmake_preset }} --output-on-failure --parallel \
+                    ${{ matrix.multi_config && format('-C {0}', env.CMAKE_BUILD_TYPE) || '' }}
+
+            - name: Package & checksum
+              run: |
+                  set -euo pipefail
+                  mkdir -p dist staging
+                  src_bin=""
+                  for candidate in \
+                    "build/Release/${{ matrix.binary }}" \
+                    "build/${{ matrix.binary }}" \
+                    "out/build/${{ matrix.cmake_preset }}/${{ matrix.binary }}" \
+                    "out/build/${{ matrix.cmake_preset }}/bin/Release/${{ matrix.binary }}"
+                  do
+                    if [ -f "$candidate" ]; then
+                      src_bin="$candidate"
+                      break
+                    fi
+                  done
+                  test -n "$src_bin"
+                  cp "$src_bin" "staging/${{ matrix.binary }}"
+
+                  pkg="dot-ls-${{ matrix.platform }}.${{ matrix.archive_ext }}"
+                  if [ "${{ matrix.archive_ext }}" = "zip" ]; then
+                    (cd staging && 7z a "../dist/$pkg" "${{ matrix.binary }}")
+                  else
+                    tar -C staging -czf "dist/$pkg" "${{ matrix.binary }}"
+                  fi
+
+                  (
+                    cd dist
+                    if command -v sha256sum >/dev/null 2>&1; then
+                      sha256sum "$pkg" > "$pkg.sha256"
+                    else
+                      shasum -a 256 "$pkg" > "$pkg.sha256"
+                    fi
+                  )
+
+            - name: Upload artifact
+              uses: actions/upload-artifact@v7
+              with:
+                  name: dot-ls-${{ matrix.platform }}
+                  path: dist/dot-ls-${{ matrix.platform }}.*
+                  if-no-files-found: error
+                  overwrite: true
+
+    release:
+        if: github.ref_type == 'tag'
+        needs: build
+        runs-on: ubuntu-latest
+        timeout-minutes: 10
+        defaults:
+            run:
+                shell: bash
+        permissions:
+            contents: write
+        steps:
+            - name: Download all artifacts
+              uses: actions/download-artifact@v7
+              with:
+                  path: artifacts
+                  merge-multiple: true
+
+            - name: Aggregate checksums
+              run: |
+                  set -euo pipefail
+                  shopt -s nullglob
+                  files=(artifacts/*.sha256)
+                  if [ ${#files[@]} -eq 0 ]; then
+                    echo "no checksum files found" >&2
+                    exit 1
+                  fi
+                  cat "${files[@]}" > artifacts/SHA256SUMS.txt
+
+            - name: Create GitHub Release
+              uses: softprops/action-gh-release@v3
+              with:
+                  files: |
+                      artifacts/dot-ls-*.tar.gz
+                      artifacts/dot-ls-*.zip
+                      artifacts/SHA256SUMS.txt
+                  generate_release_notes: true
