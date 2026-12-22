@@ -44,15 +44,36 @@ struct SemanticTokensLegend : public Protocol {
 
 struct SemanticTokensOptions : public WorkDoneProgressOptions {
     auto Encode() -> nlohmann::json override {
-        return nlohmann::json{{"legend", legend.Encode()}, {"full", full}, {"range", range}};
+        nlohmann::json json;
+        json["legend"] = legend.Encode();
+        json["range"]  = range;
+        if (full) {
+            if (fullDelta)
+                json["full"] = nlohmann::json{{"delta", true}};
+            else
+                json["full"] = true;
+        } else {
+            json["full"] = false;
+        }
+        return json;
     }
 
     SemanticTokensLegend legend;
-    bool                 range = false;
-    bool                 full  = false;
+    bool                 range     = false;
+    bool                 full      = false;
+    bool                 fullDelta = false;
 };
 
 struct DiagnosticOptions : public WorkDoneProgressOptions {
+    auto Encode() -> nlohmann::json override {
+        nlohmann::json json;
+        if (!identifier.empty())
+            json["identifier"] = identifier;
+        json["interFileDependencies"] = interFileDependencies;
+        json["workspaceDiagnostics"]  = workspaceDiagnostics;
+        return json;
+    }
+
     std::string identifier;
     bool        interFileDependencies = false;
     bool        workspaceDiagnostics  = false;
@@ -168,15 +189,23 @@ struct WorkspaceFoldersServerCapabilities : public Protocol {
 struct Workspace : public Protocol {
     auto Encode() -> nlohmann::json override {
         nlohmann::json json;
-
-        json["workspaceFolders"] = workspaceFolders.Encode();
-        json["fileOperations"]   = fileOperations.Encode();
-
+        if (workspaceFolders.supported || workspaceFolders.changeNotifications)
+            json["workspaceFolders"] = workspaceFolders.Encode();
+        if (!fileOperations.willRename.filters.empty())
+            json["fileOperations"] = fileOperations.Encode();
         return json;
     }
 
     WorkspaceFoldersServerCapabilities workspaceFolders;
     FileOperations                     fileOperations;
+};
+
+struct TextDocumentContentOptions : public Protocol {
+    auto Encode() -> nlohmann::json override {
+        return nlohmann::json{{"schemes", schemes}};
+    }
+
+    std::vector<std::string> schemes;
 };
 
 struct ServerCapabilities : public Protocol {
@@ -203,8 +232,12 @@ struct ServerCapabilities : public Protocol {
             json["referencesProvider"] = true;
         if (documentFormattingProvider)
             json["documentFormattingProvider"] = true;
-        if (documentRangeFormattingProvider)
-            json["documentRangeFormattingProvider"] = true;
+        if (documentRangeFormattingProvider) {
+            if (documentRangeFormattingRangesSupport)
+                json["documentRangeFormattingProvider"] = nlohmann::json{{"rangesSupport", true}};
+            else
+                json["documentRangeFormattingProvider"] = true;
+        }
         if (documentSymbolProvider)
             json["documentSymbolProvider"] = true;
         if (renameProvider) {
@@ -217,17 +250,33 @@ struct ServerCapabilities : public Protocol {
             json["foldingRangeProvider"] = true;
         if (selectionRangeProvider)
             json["selectionRangeProvider"] = true;
-        if (codeActionProvider)
-            json["codeActionProvider"] = true;
+        if (codeActionProvider) {
+            if (codeActionKinds.empty()) {
+                json["codeActionProvider"] = true;
+            } else {
+                nlohmann::json ca;
+                ca["codeActionKinds"] = codeActionKinds;
+                if (codeActionResolveProvider)
+                    ca["resolveProvider"] = true;
+                json["codeActionProvider"] = ca;
+            }
+        }
         if (workspaceSymbolProvider)
             json["workspaceSymbolProvider"] = true;
+
+        if (inlineCompletionProvider)
+            json["inlineCompletionProvider"] = true;
 
         if (codeLensProvider)
             json["codeLensProvider"] = nlohmann::json{{"resolveProvider", codeLensResolveProvider}};
         if (documentLinkProvider)
             json["documentLinkProvider"] = nlohmann::json{{"resolveProvider", documentLinkResolveProvider}};
-        if (inlayHintProvider)
-            json["inlayHintProvider"] = true;
+        if (inlayHintProvider) {
+            if (inlayHintResolveProvider)
+                json["inlayHintProvider"] = nlohmann::json{{"resolveProvider", true}};
+            else
+                json["inlayHintProvider"] = true;
+        }
         if (!documentOnTypeFormattingProvider.firstTriggerCharacter.empty()) {
             json["documentOnTypeFormattingProvider"] = nlohmann::json{
                 {"firstTriggerCharacter", documentOnTypeFormattingProvider.firstTriggerCharacter},
@@ -251,6 +300,25 @@ struct ServerCapabilities : public Protocol {
         if (colorProvider)
             json["colorProvider"] = true;
 
+        if (callHierarchyProvider)
+            json["callHierarchyProvider"] = true;
+        if (typeHierarchyProvider)
+            json["typeHierarchyProvider"] = true;
+        if (inlineValueProvider)
+            json["inlineValueProvider"] = true;
+        if (monikerProvider)
+            json["monikerProvider"] = true;
+        if (!diagnosticProvider.identifier.empty())
+            json["diagnosticProvider"] = diagnosticProvider.Encode();
+
+        {
+            nlohmann::json ws = workspace.Encode();
+            if (!textDocumentContent.schemes.empty())
+                ws["textDocumentContent"] = textDocumentContent.Encode();
+            if (!ws.empty())
+                json["workspace"] = ws;
+        }
+
         return json;
     }
 
@@ -260,41 +328,62 @@ struct ServerCapabilities : public Protocol {
     CompletionOptions               completionProvider;
     bool                            hoverProvider = false;
     SignatureHelpOptions            signatureHelpProvider;
-    bool                            declarationProvider             = false;
-    bool                            definitionProvider              = false;
-    bool                            typeDefinitionProvider          = false;
-    bool                            implementationProvider          = false;
-    bool                            referencesProvider              = false;
-    bool                            documentHighlightProvider       = false;
-    bool                            documentSymbolProvider          = false;
-    bool                            codeActionProvider              = false;
-    bool                            codeLensProvider                = false;
-    bool                            codeLensResolveProvider         = false;
-    bool                            documentLinkProvider            = false;
-    bool                            documentLinkResolveProvider     = false;
-    bool                            colorProvider                   = false;
-    bool                            documentFormattingProvider      = false;
-    bool                            documentRangeFormattingProvider = false;
+    bool                            declarationProvider       = false;
+    bool                            definitionProvider        = false;
+    bool                            typeDefinitionProvider    = false;
+    bool                            implementationProvider    = false;
+    bool                            referencesProvider        = false;
+    bool                            documentHighlightProvider = false;
+    bool                            documentSymbolProvider    = false;
+    bool                            codeActionProvider        = false;
+    bool                            codeActionResolveProvider = false;
+    std::vector<std::string>        codeActionKinds;
+    bool                            codeLensProvider                     = false;
+    bool                            codeLensResolveProvider              = false;
+    bool                            documentLinkProvider                 = false;
+    bool                            documentLinkResolveProvider          = false;
+    bool                            colorProvider                        = false;
+    bool                            documentFormattingProvider           = false;
+    bool                            documentRangeFormattingProvider      = false;
+    bool                            documentRangeFormattingRangesSupport = false;
     DocumentOnTypeFormattingOptions documentOnTypeFormattingProvider;
     bool                            renameProvider        = false;
     bool                            renamePrepareProvider = false;
-    bool                            foldingRangeProvider = false;
+    bool                            foldingRangeProvider  = false;
     ExecuteCommandOptions           executeCommandProvider;
     bool                            selectionRangeProvider     = false;
     bool                            linkedEditingRangeProvider = false;
     bool                            callHierarchyProvider      = false;
     SemanticTokensOptions           semanticTokensProvider;
     bool                            monikerProvider{false};
-    bool                            typeHierarchyProvider = false;
-    bool                            inlineValueProvider   = false;
-    bool                            inlayHintProvider     = false;
+    bool                            typeHierarchyProvider    = false;
+    bool                            inlineValueProvider      = false;
+    bool                            inlayHintProvider        = false;
+    bool                            inlayHintResolveProvider = false;
     DiagnosticOptions               diagnosticProvider;
-    bool                            workspaceSymbolProvider = false;
+    bool                            workspaceSymbolProvider  = false;
+    bool                            inlineCompletionProvider = false;
     Workspace                       workspace;
+    TextDocumentContentOptions      textDocumentContent;
     std::any                        experimental;
 };
 
-struct ClientCapabilities : public Protocol {};
+struct ClientCapabilities : public Protocol {
+    void Decode(const nlohmann::json &json) override {
+        // general.positionEncodings（LSP 3.17）
+        if (json.contains("general") && json["general"].is_object()) {
+            const auto &general = json["general"];
+            if (general.contains("positionEncodings") && general["positionEncodings"].is_array()) {
+                for (const auto &e : general["positionEncodings"]) {
+                    if (e.is_string())
+                        positionEncodings.push_back(e.template get<std::string>());
+                }
+            }
+        }
+    }
+
+    std::vector<std::string> positionEncodings;
+};
 
 struct WorkspaceFolder : public Protocol {
     void Decode(const nlohmann::json &json) override {

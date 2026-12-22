@@ -3,6 +3,7 @@
 #include "protocol/lsp/basic.hpp"
 
 #include <any>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -123,10 +124,59 @@ struct SemanticTokensParams : public Protocol {
 
 struct SemanticTokens : public Protocol {
     auto Encode() -> nlohmann::json override {
-        return nlohmann::json{{"data", data}};
+        nlohmann::json json;
+        json["data"] = data;
+        if (!resultId.empty())
+            json["resultId"] = resultId;
+        return json;
     }
 
+    std::string           resultId;
     std::vector<uint32_t> data;
+};
+
+struct SemanticTokensDeltaParams : public WorkDoneProgressParams, PartialResultParams {
+    void Decode(const nlohmann::json &input) override {
+        WorkDoneProgressParams::Decode(input);
+        if (input.contains("textDocument"))
+            textDocument.Decode(input["textDocument"]);
+        if (input.contains("previousResultId") && input["previousResultId"].is_string())
+            previousResultId = input["previousResultId"].template get<std::string>();
+    }
+
+    TextDocumentIdentifier textDocument;
+    std::string            previousResultId;
+};
+
+struct SemanticTokensEdit : public Protocol {
+    auto Encode() -> nlohmann::json override {
+        nlohmann::json json;
+        json["start"]       = start;
+        json["deleteCount"] = deleteCount;
+        if (data.has_value())
+            json["data"] = *data;
+        return json;
+    }
+
+    uint32_t                             start{0};
+    uint32_t                             deleteCount{0};
+    std::optional<std::vector<uint32_t>> data;
+};
+
+struct SemanticTokensDelta : public Protocol {
+    auto Encode() -> nlohmann::json override {
+        nlohmann::json json;
+        if (!resultId.empty())
+            json["resultId"] = resultId;
+        auto arr = nlohmann::json::array();
+        for (auto &e : edits)
+            arr.push_back(e.Encode());
+        json["edits"] = arr;
+        return json;
+    }
+
+    std::string                     resultId;
+    std::vector<SemanticTokensEdit> edits;
 };
 
 // ── Definition / Declaration ─────────────────────────────────────────────────
@@ -751,6 +801,367 @@ struct LinkedEditingRanges : public Protocol {
     }
 
     std::vector<Range> ranges;
+};
+
+// ── LSP 3.18: Inline Completion ──────────────────────────────────────────────
+
+enum class InlineCompletionTriggerKind : int {
+    Invoked   = 1,  // 用户显式触发，可返回多个候选项供循环切换
+    Automatic = 2,  // 编辑时自动触发，返回一个候选项即可
+};
+
+struct SelectedCompletionInfo : public Protocol {
+    void Decode(const nlohmann::json &input) override {
+        if (input.contains("range"))
+            range.Decode(input["range"]);
+        if (input.contains("text") && input["text"].is_string())
+            text = input["text"].template get<std::string>();
+    }
+
+    Range       range;
+    std::string text;
+};
+
+struct InlineCompletionContext : public Protocol {
+    InlineCompletionTriggerKind           triggerKind{InlineCompletionTriggerKind::Invoked};
+    std::optional<SelectedCompletionInfo> selectedCompletionInfo;
+};
+
+struct InlineCompletionParams : public TextDocumentPositionParams, WorkDoneProgressParams {
+    void Decode(const nlohmann::json &input) override {
+        WorkDoneProgressParams::Decode(input);
+        if (input.contains("textDocument"))
+            textDocument.Decode(input["textDocument"]);
+        if (input.contains("position"))
+            position.Decode(input["position"]);
+        if (input.contains("context") && input["context"].is_object()) {
+            const auto &ctx = input["context"];
+            if (ctx.contains("triggerKind") && ctx["triggerKind"].is_number_integer())
+                context.triggerKind = static_cast<InlineCompletionTriggerKind>(ctx["triggerKind"].template get<int>());
+            if (ctx.contains("selectedCompletionInfo") && ctx["selectedCompletionInfo"].is_object()) {
+                SelectedCompletionInfo info;
+                info.Decode(ctx["selectedCompletionInfo"]);
+                context.selectedCompletionInfo = std::move(info);
+            }
+        }
+    }
+
+    InlineCompletionContext context;
+};
+
+struct InlineCompletionItem : public Protocol {
+    auto Encode() -> nlohmann::json override {
+        nlohmann::json j;
+        j["insertText"] = insertText;
+        if (!filterText.empty())
+            j["filterText"] = filterText;
+        if (range.has_value())
+            j["range"] = range->Encode();
+        if (command.has_value())
+            j["command"] = nlohmann::json{{"title", command->title}, {"command", command->command}};
+        return j;
+    }
+
+    std::string            insertText;
+    std::string            filterText;
+    std::optional<Range>   range;
+    std::optional<Command> command;
+};
+
+struct InlineCompletionList : public Protocol {
+    auto Encode() -> nlohmann::json override {
+        auto arr = nlohmann::json::array();
+        for (auto &item : items)
+            arr.push_back(item.Encode());
+        return nlohmann::json{{"items", arr}};
+    }
+
+    std::vector<InlineCompletionItem> items;
+};
+
+// ── LSP 3.18: Ranges Formatting ──────────────────────────────────────────────
+
+struct DocumentRangesFormattingParams : public WorkDoneProgressParams {
+    void Decode(const nlohmann::json &input) override {
+        WorkDoneProgressParams::Decode(input);
+        if (input.contains("textDocument"))
+            textDocument.Decode(input["textDocument"]);
+        if (input.contains("ranges") && input["ranges"].is_array()) {
+            for (const auto &r : input["ranges"]) {
+                Range range;
+                range.Decode(r);
+                ranges.push_back(std::move(range));
+            }
+        }
+        if (input.contains("options"))
+            options.Decode(input["options"]);
+    }
+
+    TextDocumentIdentifier textDocument;
+    std::vector<Range>     ranges;
+    FormattingOptions      options;
+};
+
+// ── LSP 3.17: Pull Diagnostics ────────────────────────────────────────────
+
+struct PreviousResultId : public Protocol {
+    void Decode(const nlohmann::json &input) override {
+        if (input.contains("uri") && input["uri"].is_string())
+            uri = input["uri"].template get<std::string>();
+        if (input.contains("value") && input["value"].is_string())
+            value = input["value"].template get<std::string>();
+    }
+
+    std::string uri;
+    std::string value;
+};
+
+struct DocumentDiagnosticParams : public WorkDoneProgressParams, PartialResultParams {
+    void Decode(const nlohmann::json &input) override {
+        WorkDoneProgressParams::Decode(input);
+        if (input.contains("textDocument"))
+            textDocument.Decode(input["textDocument"]);
+        if (input.contains("identifier") && input["identifier"].is_string())
+            identifier = input["identifier"].template get<std::string>();
+        if (input.contains("previousResultId") && input["previousResultId"].is_string())
+            previousResultId = input["previousResultId"].template get<std::string>();
+    }
+
+    TextDocumentIdentifier textDocument;
+    std::string            identifier;
+    std::string            previousResultId;
+};
+
+struct WorkspaceDiagnosticParams : public WorkDoneProgressParams, PartialResultParams {
+    void Decode(const nlohmann::json &input) override {
+        WorkDoneProgressParams::Decode(input);
+        if (input.contains("identifier") && input["identifier"].is_string())
+            identifier = input["identifier"].template get<std::string>();
+        if (input.contains("previousResultIds") && input["previousResultIds"].is_array()) {
+            for (const auto &item : input["previousResultIds"]) {
+                PreviousResultId id;
+                id.Decode(item);
+                previousResultIds.push_back(std::move(id));
+            }
+        }
+    }
+
+    std::string                   identifier;
+    std::vector<PreviousResultId> previousResultIds;
+};
+
+// ── LSP 3.17: Inline Value ─────────────────────────────────────────────────
+
+struct InlineValueContext : public Protocol {
+    void Decode(const nlohmann::json &input) override {
+        if (input.contains("frameId") && input["frameId"].is_number_integer())
+            frameId = input["frameId"].template get<std::int64_t>();
+        if (input.contains("stoppedLocation"))
+            stoppedLocation.Decode(input["stoppedLocation"]);
+    }
+
+    std::int64_t frameId{0};
+    Range        stoppedLocation;
+};
+
+struct InlineValueParams : public WorkDoneProgressParams {
+    void Decode(const nlohmann::json &input) override {
+        WorkDoneProgressParams::Decode(input);
+        if (input.contains("textDocument"))
+            textDocument.Decode(input["textDocument"]);
+        if (input.contains("range"))
+            range.Decode(input["range"]);
+        if (input.contains("context") && input["context"].is_object())
+            context.Decode(input["context"]);
+    }
+
+    TextDocumentIdentifier textDocument;
+    Range                  range;
+    InlineValueContext     context;
+};
+
+struct InlineValueText : public Protocol {
+    auto Encode() -> nlohmann::json override {
+        return nlohmann::json{{"range", range.Encode()}, {"text", text}};
+    }
+
+    Range       range;
+    std::string text;
+};
+
+// ── LSP 3.16: Moniker ──────────────────────────────────────────────────────
+
+struct MonikerParams : public TextDocumentPositionParams, WorkDoneProgressParams, PartialResultParams {
+    void Decode(const nlohmann::json &input) override {
+        WorkDoneProgressParams::Decode(input);
+        if (input.contains("textDocument"))
+            textDocument.Decode(input["textDocument"]);
+        if (input.contains("position"))
+            position.Decode(input["position"]);
+    }
+};
+
+struct Moniker : public Protocol {
+    auto Encode() -> nlohmann::json override {
+        nlohmann::json json;
+        json["scheme"]     = scheme;
+        json["identifier"] = identifier;
+        json["unique"]     = unique;
+        if (!kind.empty())
+            json["kind"] = kind;
+        return json;
+    }
+
+    std::string scheme;
+    std::string identifier;
+    std::string unique;  // document | project | group | scheme | global
+    std::string kind;    // import | export | local
+};
+
+// ── LSP 3.16: Call Hierarchy ──────────────────────────────────────────
+
+struct CallHierarchyItem : public Protocol {
+    auto Encode() -> nlohmann::json override {
+        nlohmann::json json;
+        json["name"] = name;
+        json["kind"] = static_cast<int>(kind);
+        if (!detail.empty())
+            json["detail"] = detail;
+        json["uri"]            = uri;
+        json["range"]          = range.Encode();
+        json["selectionRange"] = selectionRange.Encode();
+        if (!data.is_null())
+            json["data"] = data;
+        return json;
+    }
+
+    void Decode(const nlohmann::json &input) override {
+        if (input.contains("name") && input["name"].is_string())
+            name = input["name"].template get<std::string>();
+        if (input.contains("kind") && input["kind"].is_number_integer())
+            kind = static_cast<SymbolKind>(input["kind"].template get<int>());
+        if (input.contains("detail") && input["detail"].is_string())
+            detail = input["detail"].template get<std::string>();
+        if (input.contains("uri") && input["uri"].is_string())
+            uri = input["uri"].template get<std::string>();
+        if (input.contains("range"))
+            range.Decode(input["range"]);
+        if (input.contains("selectionRange"))
+            selectionRange.Decode(input["selectionRange"]);
+        if (input.contains("data"))
+            data = input["data"];
+    }
+
+    std::string    name;
+    SymbolKind     kind{SymbolKind::Variable};
+    std::string    detail;
+    std::string    uri;
+    Range          range;
+    Range          selectionRange;
+    nlohmann::json data;
+};
+
+struct CallHierarchyPrepareParams : public TextDocumentPositionParams, WorkDoneProgressParams {
+    void Decode(const nlohmann::json &input) override {
+        WorkDoneProgressParams::Decode(input);
+        if (input.contains("textDocument"))
+            textDocument.Decode(input["textDocument"]);
+        if (input.contains("position"))
+            position.Decode(input["position"]);
+    }
+};
+
+struct CallHierarchyIncomingCallsParams : public WorkDoneProgressParams, PartialResultParams {
+    void Decode(const nlohmann::json &input) override {
+        WorkDoneProgressParams::Decode(input);
+        if (input.contains("item") && input["item"].is_object())
+            item.Decode(input["item"]);
+    }
+
+    CallHierarchyItem item;
+};
+
+struct CallHierarchyOutgoingCallsParams : public WorkDoneProgressParams, PartialResultParams {
+    void Decode(const nlohmann::json &input) override {
+        WorkDoneProgressParams::Decode(input);
+        if (input.contains("item") && input["item"].is_object())
+            item.Decode(input["item"]);
+    }
+
+    CallHierarchyItem item;
+};
+
+// ── LSP 3.17: Type Hierarchy ──────────────────────────────────────────
+
+struct TypeHierarchyItem : public Protocol {
+    auto Encode() -> nlohmann::json override {
+        nlohmann::json json;
+        json["name"] = name;
+        json["kind"] = static_cast<int>(kind);
+        if (!detail.empty())
+            json["detail"] = detail;
+        json["uri"]            = uri;
+        json["range"]          = range.Encode();
+        json["selectionRange"] = selectionRange.Encode();
+        if (!data.is_null())
+            json["data"] = data;
+        return json;
+    }
+
+    void Decode(const nlohmann::json &input) override {
+        if (input.contains("name") && input["name"].is_string())
+            name = input["name"].template get<std::string>();
+        if (input.contains("kind") && input["kind"].is_number_integer())
+            kind = static_cast<SymbolKind>(input["kind"].template get<int>());
+        if (input.contains("detail") && input["detail"].is_string())
+            detail = input["detail"].template get<std::string>();
+        if (input.contains("uri") && input["uri"].is_string())
+            uri = input["uri"].template get<std::string>();
+        if (input.contains("range"))
+            range.Decode(input["range"]);
+        if (input.contains("selectionRange"))
+            selectionRange.Decode(input["selectionRange"]);
+        if (input.contains("data"))
+            data = input["data"];
+    }
+
+    std::string    name;
+    SymbolKind     kind{SymbolKind::Class};
+    std::string    detail;
+    std::string    uri;
+    Range          range;
+    Range          selectionRange;
+    nlohmann::json data;
+};
+
+struct TypeHierarchyPrepareParams : public TextDocumentPositionParams, WorkDoneProgressParams {
+    void Decode(const nlohmann::json &input) override {
+        WorkDoneProgressParams::Decode(input);
+        if (input.contains("textDocument"))
+            textDocument.Decode(input["textDocument"]);
+        if (input.contains("position"))
+            position.Decode(input["position"]);
+    }
+};
+
+struct TypeHierarchySupertypesParams : public WorkDoneProgressParams, PartialResultParams {
+    void Decode(const nlohmann::json &input) override {
+        WorkDoneProgressParams::Decode(input);
+        if (input.contains("item") && input["item"].is_object())
+            item.Decode(input["item"]);
+    }
+
+    TypeHierarchyItem item;
+};
+
+struct TypeHierarchySubtypesParams : public WorkDoneProgressParams, PartialResultParams {
+    void Decode(const nlohmann::json &input) override {
+        WorkDoneProgressParams::Decode(input);
+        if (input.contains("item") && input["item"].is_object())
+            item.Decode(input["item"]);
+    }
+
+    TypeHierarchyItem item;
 };
 
 }  // namespace lsp

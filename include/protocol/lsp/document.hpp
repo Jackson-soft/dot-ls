@@ -15,13 +15,19 @@ struct TextDocumentSyncOptions : public Protocol {
         output["change"]    = static_cast<int>(change);
         if (save)
             output["save"] = nlohmann::json{{"includeText", saveIncludeText}};
+        if (willSave)
+            output["willSave"] = true;
+        if (willSaveWaitUntil)
+            output["willSaveWaitUntil"] = true;
         return output;
     }
 
     bool                 openClose{false};
     TextDocumentSyncKind change{TextDocumentSyncKind::None};
-    bool                 save{false};            // 是否发送 save 通知
-    bool                 saveIncludeText{false}; // save 通知中是否附带文本
+    bool                 save{false};             // 是否发送 save 通知
+    bool                 saveIncludeText{false};  // save 通知中是否附带文本
+    bool                 willSave{false};
+    bool                 willSaveWaitUntil{false};
 };
 
 struct DidOpenTextDocumentParams : public Protocol {

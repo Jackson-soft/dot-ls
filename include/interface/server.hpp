@@ -130,15 +130,41 @@ private:
         return nlohmann::json{{"code", code}, {"message", message}};
     }
 
-    // ── 辅助：发送服务端主动请求（fire-and-forget，不等待响应）──────────────
-    void sendServerRequest(const std::string &method, const nlohmann::json &params) {
+    // ── 辅助：发送服务端主动请求（可选择性注册响应回调）─────────────────
+    void sendServerRequest(const std::string                          &method,
+                           const nlohmann::json                       &params,
+                           std::function<void(const nlohmann::json &)> onResponse = {}) {
+        const int      id = ++serverRequestId_;
         nlohmann::json req;
-        req["jsonrpc"]         = "2.0";
-        req["id"]              = ++serverRequestId_;
-        req["method"]          = method;
-        req["params"]          = params;
+        req["jsonrpc"] = "2.0";
+        req["id"]      = id;
+        req["method"]  = method;
+        req["params"]  = params;
+        if (onResponse)
+            pendingServerRequests_[id] = std::move(onResponse);
         const std::string body = req.dump();
         txQueue_.push_back(std::format("{}{}{}{}", lsp::HeaderLen, body.size(), lsp::Delimiter, body));
+    }
+
+    // ── 辅助：处理客户端发回的响应消息（服务端主动请求的回包）─────────
+    void handleResponse(const nlohmann::json &msg) {
+        if (!msg.contains("id") || !msg["id"].is_number_integer())
+            return;
+        const int id = msg["id"].get<int>();
+        if (auto it = pendingServerRequests_.find(id); it != pendingServerRequests_.end()) {
+            auto callback = std::move(it->second);
+            pendingServerRequests_.erase(it);
+            try {
+                callback(msg);
+            } catch (const std::exception &e) {
+                std::print(stderr, "[dot-ls] response handler error: {}\n", e.what());
+            }
+        }
+    }
+
+    // ── 辅助：通知客户端刷新指定文档的内容（LSP 3.18，server → client）───
+    void RequestTextDocumentContentRefresh(const std::string &uri) {
+        sendServerRequest("workspace/textDocumentContent/refresh", nlohmann::json{{"uri", uri}});
     }
 
     // ── 辅助：发送服务端主动通知 ────────────────────────────────────────────────────────
@@ -265,6 +291,9 @@ private:
         handler_.emplace("textDocument/inlayHint", [app = app_](const nlohmann::json &params) {
             return app->InlayHint(params);
         });
+        handler_.emplace("inlayHint/resolve", [app = app_](const nlohmann::json &params) {
+            return app->InlayHintResolve(params);
+        });
         handler_.emplace("textDocument/codeLens", [app = app_](const nlohmann::json &params) {
             return app->CodeLens(params);
         });
@@ -295,12 +324,79 @@ private:
         handler_.emplace("textDocument/colorPresentation", [app = app_](const nlohmann::json &params) {
             return app->ColorPresentation(params);
         });
-        // ── 协议合规：收到但无需处理的通知 ──────────────────────────────────────
+        // ── LSP 3.18 handlers ─────────────────────────────────────────────
+        handler_.emplace("textDocument/inlineCompletion", [app = app_](const nlohmann::json &params) {
+            return app->InlineCompletion(params);
+        });
+        handler_.emplace("textDocument/rangesFormatting", [app = app_](const nlohmann::json &params) {
+            return app->RangesFormatting(params);
+        });
+        handler_.emplace("workspace/textDocumentContent", [app = app_](const nlohmann::json &params) {
+            return app->TextDocumentContent(params);
+        });
+        // ── LSP 3.16/3.17 handlers ───────────────────────────────────────────
+        handler_.emplace("textDocument/semanticTokens/full/delta", [app = app_](const nlohmann::json &params) {
+            return app->SemanticTokensDelta(params);
+        });
+        handler_.emplace("textDocument/inlineValue", [app = app_](const nlohmann::json &params) {
+            return app->InlineValue(params);
+        });
+        handler_.emplace("textDocument/moniker", [app = app_](const nlohmann::json &params) {
+            return app->Moniker(params);
+        });
+        handler_.emplace("textDocument/prepareCallHierarchy", [app = app_](const nlohmann::json &params) {
+            return app->PrepareCallHierarchy(params);
+        });
+        handler_.emplace("callHierarchy/incomingCalls", [app = app_](const nlohmann::json &params) {
+            return app->CallHierarchyIncomingCalls(params);
+        });
+        handler_.emplace("callHierarchy/outgoingCalls", [app = app_](const nlohmann::json &params) {
+            return app->CallHierarchyOutgoingCalls(params);
+        });
+        handler_.emplace("textDocument/prepareTypeHierarchy", [app = app_](const nlohmann::json &params) {
+            return app->PrepareTypeHierarchy(params);
+        });
+        handler_.emplace("typeHierarchy/supertypes", [app = app_](const nlohmann::json &params) {
+            return app->TypeHierarchySupertypes(params);
+        });
+        handler_.emplace("typeHierarchy/subtypes", [app = app_](const nlohmann::json &params) {
+            return app->TypeHierarchySubtypes(params);
+        });
+        handler_.emplace("workspaceSymbol/resolve", [app = app_](const nlohmann::json &params) {
+            return app->WorkspaceSymbolResolve(params);
+        });
+        handler_.emplace("codeAction/resolve", [app = app_](const nlohmann::json &params) {
+            return app->CodeActionResolve(params);
+        });
+        handler_.emplace("textDocument/diagnostic", [app = app_](const nlohmann::json &params) {
+            return app->Diagnostic(params);
+        });
+        handler_.emplace("workspace/diagnostic", [app = app_](const nlohmann::json &params) {
+            return app->WorkspaceDiagnostic(params);
+        });
+        handler_.emplace("textDocument/willSaveWaitUntil", [](const nlohmann::json &) {
+            return nlohmann::json::array();
+        });
+        handler_.emplace("workspace/willCreateFiles", [](const nlohmann::json &) {
+            return nlohmann::json(nullptr);
+        });
+        handler_.emplace("workspace/willRenameFiles", [](const nlohmann::json &) {
+            return nlohmann::json(nullptr);
+        });
+        handler_.emplace("workspace/willDeleteFiles", [](const nlohmann::json &) {
+            return nlohmann::json(nullptr);
+        });
+        // ── 协议合规：收到但无需处理的通知 ──────────────────────────────────
         for (const auto *noop : {"$/cancelRequest",
                                  "$/setTrace",
                                  "$/logTrace",
                                  "workspace/didChangeWatchedFiles",
-                                 "workspace/didChangeConfiguration"}) {
+                                 "workspace/didChangeConfiguration",
+                                 "textDocument/willSave",
+                                 "workspace/didChangeWorkspaceFolders",
+                                 "workspace/didCreateFiles",
+                                 "workspace/didRenameFiles",
+                                 "workspace/didDeleteFiles"}) {
             handler_.emplace(noop, [](const nlohmann::json &) {
                 return nlohmann::json{};
             });
@@ -394,6 +490,22 @@ private:
     };
 
     void dispatch(const std::string &body) {
+        // 先判断是否为服务端主动请求的响应（无 method，带 id 且包含 result/error）。
+        // 此类消息不是 JSON-RPC 请求，不能走 Request::Parse（会因缺少 method 而报错）。
+        nlohmann::json raw;
+        try {
+            raw = nlohmann::json::parse(body);
+        } catch (const std::exception &) {
+            const uranus::jsonrpc::Id nullId{nullptr};
+            sendError(nullId, -32700, "Parse error");
+            return;
+        }
+        if (raw.is_object() && !raw.contains("method") && raw.contains("id")
+            && (raw.contains("result") || raw.contains("error"))) {
+            handleResponse(raw);
+            return;
+        }
+
         auto *const  request = request_.construct();
         RequestGuard guard{request_, request};
 
@@ -434,8 +546,16 @@ private:
             if (const auto it = handler_.find(method); it != handler_.end()) {
                 auto result = it->second(request->Params());
 
-                // initialize 成功后推进状态
+                // initialize 成功后推进状态，并记录客户端是否支持 textDocumentContent
                 if (method == "initialize") {
+                    const auto &p = request->Params();
+                    if (p.contains("capabilities") && p["capabilities"].is_object()) {
+                        const auto &caps = p["capabilities"];
+                        if (caps.contains("workspace") && caps["workspace"].is_object()
+                            && caps["workspace"].contains("textDocumentContent")) {
+                            clientTextDocumentContentSupport_ = true;
+                        }
+                    }
                     state_ = State::Running;
                 }
 
@@ -464,6 +584,15 @@ private:
                 const auto diagParams = app_->Diagnose(request->Params());
                 if (!diagParams.is_null()) {
                     sendNotification("textDocument/publishDiagnostics", diagParams);
+                }
+            }
+
+            // LSP 3.18: 文档保存后通知客户端刷新服务端提供的文档内容
+            if (method == "textDocument/didSave" && clientTextDocumentContentSupport_) {
+                const auto &p = request->Params();
+                if (p.contains("textDocument") && p["textDocument"].contains("uri")
+                    && p["textDocument"]["uri"].is_string()) {
+                    RequestTextDocumentContentRefresh(p["textDocument"]["uri"].template get<std::string>());
                 }
             }
 
@@ -500,5 +629,7 @@ private:
     boost::object_pool<uranus::jsonrpc::Response>                                          response_{};
     State                                                                                  state_{State::Uninitialized};
     int serverRequestId_{0};  // 服务端主动发起请求的 ID 计数器
+    std::unordered_map<int, std::function<void(const nlohmann::json &)>> pendingServerRequests_{};
+    bool                                                                 clientTextDocumentContentSupport_{false};
 };
 }  // namespace interface

@@ -103,7 +103,7 @@ private:
 
     // 将 (line, utf16Character) 位置转换为文本中的绝对字节偏移
     static std::size_t absoluteByteOffset(const std::string &text, const lsp::Position &pos) {
-        std::size_t byte = 0;
+        std::size_t   byte = 0;
         std::uint64_t line = 0;
         while (line < pos.line) {
             const auto nl = text.find('\n', byte);
@@ -114,7 +114,10 @@ private:
             ++line;
         }
         const auto row = infra::common::LineTextAt(text, static_cast<uint32_t>(pos.line));
-        return byte + infra::common::Utf16ToUtf8Byte(row, static_cast<uint32_t>(pos.character));
+        return byte
+             + infra::common::PositionToByte(row,
+                                             static_cast<uint32_t>(pos.character),
+                                             infra::common::NegotiatedPositionEncoding());
     }
 
     // 增量编辑：用 newText 替换 [range.start, range.end) 区间（UTF-16 偏移需先转换为字节偏移）

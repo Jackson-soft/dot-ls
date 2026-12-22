@@ -83,6 +83,14 @@ struct ColorEntry {
     bool        quoted{false};
 };
 
+// 边端点（用于 call hierarchy）
+struct EdgeEntry {
+    std::string fromName;
+    std::string toName;
+    uint32_t    fromLine{0}, fromChar{0}, fromEndLine{0}, fromEndChar{0};
+    uint32_t    toLine{0}, toChar{0}, toEndLine{0}, toEndChar{0};
+};
+
 // 图统计（用于 inlay hint / code lens）
 struct GraphStats {
     uint32_t    nodeCount{0};
@@ -592,6 +600,60 @@ public:
                 ++stats.edgeCount;
         });
         return stats;
+    }
+
+    // ── 边列表（用于 call hierarchy）────────────────────────────────────────
+    [[nodiscard]] std::vector<EdgeEntry> GetEdges(const TSTree *tree, std::string_view source) const {
+        std::vector<EdgeEntry> result;
+        TSNode                 root = ts_tree_root_node(tree);
+        walk(root, [&](TSNode node) {
+            if (std::strcmp(ts_node_type(node), "edge_stmt") != 0)
+                return;
+            struct EndpointInfo {
+                std::string name;
+                uint32_t    sl{0}, sc{0}, el{0}, ec{0};
+            };
+            std::vector<EndpointInfo> endpoints;
+            for (uint32_t i = 0; i < ts_node_child_count(node); ++i) {
+                TSNode      child = ts_node_child(node, i);
+                const char *t     = ts_node_type(child);
+                if (std::strcmp(t, "node_id") != 0 && std::strcmp(t, "subgraph") != 0)
+                    continue;
+                TSNode      target = child;
+                std::string name;
+                if (std::strcmp(t, "node_id") == 0) {
+                    if (ts_node_named_child_count(child) > 0)
+                        target = ts_node_named_child(child, 0);
+                    name = nodeText(source, target);
+                } else {
+                    TSNode idNode = ts_node_child_by_field_name(child, "id", 2);
+                    if (!ts_node_is_null(idNode)) {
+                        target = idNode;
+                        name   = nodeText(source, target);
+                    } else {
+                        name = "<subgraph>";
+                    }
+                }
+                auto sp = ts_node_start_point(target);
+                auto ep = ts_node_end_point(target);
+                endpoints.push_back({name, sp.row, sp.column, ep.row, ep.column});
+            }
+            for (std::size_t i = 0; i + 1 < endpoints.size(); ++i) {
+                EdgeEntry e;
+                e.fromName    = endpoints[i].name;
+                e.fromLine    = endpoints[i].sl;
+                e.fromChar    = endpoints[i].sc;
+                e.fromEndLine = endpoints[i].el;
+                e.fromEndChar = endpoints[i].ec;
+                e.toName      = endpoints[i + 1].name;
+                e.toLine      = endpoints[i + 1].sl;
+                e.toChar      = endpoints[i + 1].sc;
+                e.toEndLine   = endpoints[i + 1].el;
+                e.toEndChar   = endpoints[i + 1].ec;
+                result.push_back(std::move(e));
+            }
+        });
+        return result;
     }
 
 private:

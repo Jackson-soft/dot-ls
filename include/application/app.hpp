@@ -5,12 +5,18 @@
 #include "domain/entity/document.hpp"
 #include "domain/service/language.hpp"
 #include "domain/service/lifecycle.hpp"
+#include "infra/common/uri.hpp"
 #include "infra/formatter/dot_formatter.hpp"
 #include "protocol/lsp/basic.hpp"
 #include "protocol/lsp/language.hpp"
+#include "protocol/lsp/workspace.hpp"
 
+#include <cstddef>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <nlohmann/json.hpp>
+#include <unordered_map>
 
 namespace application {
 class App : public std::enable_shared_from_this<application::App> {
@@ -58,13 +64,18 @@ public:
         const auto *doc = document_->Get(input.textDocument.uri);
         if (!doc)
             return nullptr;
-        return language_
-            ->Rename(static_cast<uint32_t>(input.position.line),
-                     static_cast<uint32_t>(input.position.character),
-                     input.textDocument.uri,
-                     input.newName,
-                     doc->text)
-            .Encode();
+        auto name = language_->IdentifierAtPos(static_cast<uint32_t>(input.position.line),
+                                               static_cast<uint32_t>(input.position.character),
+                                               doc->text);
+        if (!name)
+            return nullptr;
+        lsp::WorkspaceEdit edit;
+        for (const auto &[uri, entry] : document_->GetAllEntries()) {
+            auto edits = language_->RenameByName(*name, input.newName, entry.text);
+            if (!edits.empty())
+                edit.changes[uri] = std::move(edits);
+        }
+        return edit.Encode();
     }
 
     // textDocument/prepareRename
@@ -175,28 +186,31 @@ public:
         if (!doc)
             return nullptr;
         auto           hls = language_->DocumentHighlight(static_cast<uint32_t>(input.position.line),
-                                                          static_cast<uint32_t>(input.position.character),
-                                                          doc->text);
+                                                static_cast<uint32_t>(input.position.character),
+                                                doc->text);
         nlohmann::json arr = nlohmann::json::array();
         for (auto &hl : hls)
             arr.push_back(hl.Encode());
         return arr;
     }
 
-    // textDocument/references：返回 Location[]（而非 DocumentHighlight[]）
+    // textDocument/references：返回跨文档的 Location[]
     auto References(const nlohmann::json &params) -> nlohmann::json {
         lsp::ReferenceParams input;
         input.Decode(params);
         const auto *doc = document_->Get(input.textDocument.uri);
         if (!doc)
             return nullptr;
-        auto           locs = language_->References(static_cast<uint32_t>(input.position.line),
-                                                    static_cast<uint32_t>(input.position.character),
-                                                    input.textDocument.uri,
-                                                    doc->text);
-        nlohmann::json arr  = nlohmann::json::array();
-        for (auto &loc : locs)
-            arr.push_back(loc.Encode());
+        auto name = language_->IdentifierAtPos(static_cast<uint32_t>(input.position.line),
+                                               static_cast<uint32_t>(input.position.character),
+                                               doc->text);
+        if (!name)
+            return nlohmann::json::array();
+        nlohmann::json arr = nlohmann::json::array();
+        for (const auto &[uri, entry] : document_->GetAllEntries()) {
+            for (auto &loc : language_->ReferencesByName(*name, uri, entry.text))
+                arr.push_back(loc.Encode());
+        }
         return arr;
     }
 
@@ -206,7 +220,35 @@ public:
         const auto *doc = document_->Get(input.textDocument.uri);
         if (!doc)
             return nullptr;
-        return language_->SemanticTokensFull(doc->text).Encode();
+        auto tokens                            = language_->SemanticTokensFull(doc->text);
+        tokens.resultId                        = std::to_string(++semanticResultCounter_);
+        semanticCache_[input.textDocument.uri] = {tokens.resultId, tokens.data};
+        return tokens.Encode();
+    }
+
+    // ── LSP 3.16: textDocument/semanticTokens/full/delta ──────────────────────────
+    auto SemanticTokensDelta(const nlohmann::json &params) -> nlohmann::json {
+        lsp::SemanticTokensDeltaParams input;
+        input.Decode(params);
+        const auto *doc = document_->Get(input.textDocument.uri);
+        if (!doc)
+            return nullptr;
+        auto              tokens      = language_->SemanticTokensFull(doc->text);
+        const std::string newResultId = std::to_string(++semanticResultCounter_);
+
+        auto it = semanticCache_.find(input.textDocument.uri);
+        if (it == semanticCache_.end() || it->second.resultId != input.previousResultId) {
+            // 没有匹配的先前结果：退回返回完整 token 集合
+            tokens.resultId                        = newResultId;
+            semanticCache_[input.textDocument.uri] = {newResultId, tokens.data};
+            return tokens.Encode();
+        }
+
+        lsp::SemanticTokensDelta delta;
+        delta.resultId                         = newResultId;
+        delta.edits                            = diffTokenData(it->second.data, tokens.data);
+        semanticCache_[input.textDocument.uri] = {newResultId, tokens.data};
+        return delta.Encode();
     }
 
     // 推送诊断通知参数（供 Server 调用）
@@ -251,6 +293,11 @@ public:
         for (auto &h : hints)
             arr.push_back(h.Encode());
         return arr;
+    }
+
+    // ── LSP 3.17: inlayHint/resolve ────────────────────────────────────────────
+    auto InlayHintResolve(const nlohmann::json &params) -> nlohmann::json {
+        return params;  // hints are fully resolved at request time
     }
 
     // ── textDocument/codeLens ─────────────────────────────────────────────────
@@ -307,10 +354,10 @@ public:
             .insertSpaces = input.options.insertSpaces,
         };
         auto           edits = language_->OnTypeFormatting(doc->text,
-                                                           static_cast<uint32_t>(input.position.line),
-                                                           static_cast<uint32_t>(input.position.character),
-                                                           input.ch,
-                                                           opts);
+                                                 static_cast<uint32_t>(input.position.line),
+                                                 static_cast<uint32_t>(input.position.character),
+                                                 input.ch,
+                                                 opts);
         nlohmann::json arr   = nlohmann::json::array();
         for (auto &e : edits)
             arr.push_back(e.Encode());
@@ -331,7 +378,7 @@ public:
         return language_->ExecuteCommand(input.command, uri, doc->text);
     }
 
-    // ── textDocument/codeAction ───────────────────────────────────────────────
+    // ── textDocument/codeAction ──────────────────────────────────────
     auto CodeAction(const nlohmann::json &params) -> nlohmann::json {
         lsp::CodeActionParams input;
         input.Decode(params);
@@ -339,6 +386,11 @@ public:
         if (!doc)
             return nlohmann::json::array();
         return language_->CodeActions(input.textDocument.uri, doc->text, input.range);
+    }
+
+    // ── LSP 3.16: codeAction/resolve ──────────────────────────────────────
+    auto CodeActionResolve(const nlohmann::json &params) -> nlohmann::json {
+        return params;  // 动作在生成时已完整填充
     }
 
     // ── textDocument/semanticTokens/range ────────────────────────────────────
@@ -457,10 +509,283 @@ public:
         return arr;
     }
 
+    // ── LSP 3.18: textDocument/inlineCompletion ────────────────────────────────
+    auto InlineCompletion(const nlohmann::json &params) -> nlohmann::json {
+        lsp::InlineCompletionParams input;
+        input.Decode(params);
+        const auto *doc = document_->Get(input.textDocument.uri);
+        if (!doc)
+            return nullptr;
+        auto items = language_->InlineCompletion(input, doc->text);
+        if (items.empty())
+            return nullptr;
+        nlohmann::json arr = nlohmann::json::array();
+        for (auto &item : items)
+            arr.push_back(item.Encode());
+        return arr;
+    }
+
+    // ── LSP 3.18: textDocument/rangesFormatting ────────────────────────────────
+    auto RangesFormatting(const nlohmann::json &params) -> nlohmann::json {
+        lsp::DocumentRangesFormattingParams input;
+        input.Decode(params);
+        const auto *doc = document_->Get(input.textDocument.uri);
+        if (!doc)
+            return nlohmann::json::array();
+        infra::formatter::FormattingOptions opts{
+            .tabSize      = input.options.tabSize,
+            .insertSpaces = input.options.insertSpaces,
+        };
+        auto           edits = language_->RangesFormatting(doc->text, input.ranges, opts);
+        nlohmann::json arr   = nlohmann::json::array();
+        for (auto &edit : edits)
+            arr.push_back(edit.Encode());
+        return arr;
+    }
+
+    // ── LSP 3.18: workspace/textDocumentContent ────────────────────────────────
+    auto TextDocumentContent(const nlohmann::json &params) -> nlohmann::json {
+        lsp::TextDocumentContentParams input;
+        input.Decode(params);
+        if (input.uri.empty())
+            return nullptr;
+        if (const auto *doc = document_->Get(input.uri)) {
+            lsp::TextDocumentContentResult result;
+            result.text = doc->text;
+            return result.Encode();
+        }
+        // 未打开的文档：对 file:// URI 尝试从磁盘读取
+        if (auto path = infra::common::FileUriToPath(input.uri)) {
+            std::ifstream in(*path, std::ios::binary);
+            if (in) {
+                std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                lsp::TextDocumentContentResult result;
+                result.text = std::move(text);
+                return result.Encode();
+            }
+        }
+        return nullptr;
+    }
+
+    // ── LSP 3.17: textDocument/inlineValue ─────────────────────────────
+    auto InlineValue(const nlohmann::json &params) -> nlohmann::json {
+        lsp::InlineValueParams input;
+        input.Decode(params);
+        const auto *doc = document_->Get(input.textDocument.uri);
+        if (!doc)
+            return nlohmann::json::array();
+        auto           values = language_->InlineValues(doc->text, input.range);
+        nlohmann::json arr    = nlohmann::json::array();
+        for (auto &v : values)
+            arr.push_back(v.Encode());
+        return arr;
+    }
+
+    // ── LSP 3.16: textDocument/moniker ──────────────────────────────
+    auto Moniker(const nlohmann::json &params) -> nlohmann::json {
+        lsp::MonikerParams input;
+        input.Decode(params);
+        const auto *doc = document_->Get(input.textDocument.uri);
+        if (!doc)
+            return nullptr;
+        auto monikers = language_->Monikers(static_cast<uint32_t>(input.position.line),
+                                            static_cast<uint32_t>(input.position.character),
+                                            doc->text);
+        if (monikers.empty())
+            return nullptr;
+        nlohmann::json arr = nlohmann::json::array();
+        for (auto &m : monikers)
+            arr.push_back(m.Encode());
+        return arr;
+    }
+
+    // ── LSP 3.16: textDocument/prepareCallHierarchy ─────────────────────────
+    auto PrepareCallHierarchy(const nlohmann::json &params) -> nlohmann::json {
+        lsp::CallHierarchyPrepareParams input;
+        input.Decode(params);
+        const auto *doc = document_->Get(input.textDocument.uri);
+        if (!doc)
+            return nullptr;
+        auto items = language_->PrepareCallHierarchy(static_cast<uint32_t>(input.position.line),
+                                                     static_cast<uint32_t>(input.position.character),
+                                                     input.textDocument.uri,
+                                                     doc->text);
+        if (items.empty())
+            return nullptr;
+        nlohmann::json arr = nlohmann::json::array();
+        for (auto &item : items)
+            arr.push_back(item.Encode());
+        return arr;
+    }
+
+    auto CallHierarchyIncomingCalls(const nlohmann::json &params) -> nlohmann::json {
+        lsp::CallHierarchyIncomingCallsParams input;
+        input.Decode(params);
+        const auto *doc = document_->Get(input.item.uri);
+        if (!doc)
+            return nlohmann::json::array();
+        return language_->CallHierarchyIncoming(input.item, input.item.uri, doc->text);
+    }
+
+    auto CallHierarchyOutgoingCalls(const nlohmann::json &params) -> nlohmann::json {
+        lsp::CallHierarchyOutgoingCallsParams input;
+        input.Decode(params);
+        const auto *doc = document_->Get(input.item.uri);
+        if (!doc)
+            return nlohmann::json::array();
+        return language_->CallHierarchyOutgoing(input.item, input.item.uri, doc->text);
+    }
+
+    // ── LSP 3.17: textDocument/prepareTypeHierarchy ─────────────────────────
+    auto PrepareTypeHierarchy(const nlohmann::json &params) -> nlohmann::json {
+        lsp::TypeHierarchyPrepareParams input;
+        input.Decode(params);
+        const auto *doc = document_->Get(input.textDocument.uri);
+        if (!doc)
+            return nullptr;
+        auto items = language_->PrepareTypeHierarchy(static_cast<uint32_t>(input.position.line),
+                                                     static_cast<uint32_t>(input.position.character),
+                                                     input.textDocument.uri,
+                                                     doc->text);
+        if (items.empty())
+            return nullptr;
+        nlohmann::json arr = nlohmann::json::array();
+        for (auto &item : items)
+            arr.push_back(item.Encode());
+        return arr;
+    }
+
+    auto TypeHierarchySupertypes(const nlohmann::json &params) -> nlohmann::json {
+        lsp::TypeHierarchySupertypesParams input;
+        input.Decode(params);
+        const auto *doc = document_->Get(input.item.uri);
+        if (!doc)
+            return nlohmann::json::array();
+        auto           items = language_->TypeHierarchySupertypes(input.item, input.item.uri, doc->text);
+        nlohmann::json arr   = nlohmann::json::array();
+        for (auto &item : items)
+            arr.push_back(item.Encode());
+        return arr;
+    }
+
+    auto TypeHierarchySubtypes(const nlohmann::json &params) -> nlohmann::json {
+        lsp::TypeHierarchySubtypesParams input;
+        input.Decode(params);
+        const auto *doc = document_->Get(input.item.uri);
+        if (!doc)
+            return nlohmann::json::array();
+        auto           items = language_->TypeHierarchySubtypes(input.item, input.item.uri, doc->text);
+        nlohmann::json arr   = nlohmann::json::array();
+        for (auto &item : items)
+            arr.push_back(item.Encode());
+        return arr;
+    }
+
+    // ── LSP 3.17: workspaceSymbol/resolve ─────────────────────────────
+    auto WorkspaceSymbolResolve(const nlohmann::json &params) -> nlohmann::json {
+        return params;
+    }
+
+    // ── LSP 3.17: textDocument/diagnostic ─────────────────────────────
+    auto Diagnostic(const nlohmann::json &params) -> nlohmann::json {
+        lsp::DocumentDiagnosticParams input;
+        input.Decode(params);
+        const auto *doc = document_->Get(input.textDocument.uri);
+        if (!doc)
+            return nullptr;
+
+        auto it = diagnosticCache_.find(input.textDocument.uri);
+        if (it != diagnosticCache_.end() && !input.previousResultId.empty()
+            && it->second.resultId == input.previousResultId) {
+            return nlohmann::json{{"kind", "unchanged"}, {"resultId", it->second.resultId}};
+        }
+
+        nlohmann::json items = nlohmann::json::array();
+        for (auto &d : language_->Diagnostics(doc->text))
+            items.push_back(d.Encode());
+        const std::string resultId               = std::to_string(++diagnosticResultCounter_);
+        diagnosticCache_[input.textDocument.uri] = {resultId, items};
+        return nlohmann::json{{"kind", "full"}, {"resultId", resultId}, {"items", items}};
+    }
+
+    // ── LSP 3.17: workspace/diagnostic ──────────────────────────────
+    auto WorkspaceDiagnostic(const nlohmann::json &params) -> nlohmann::json {
+        lsp::WorkspaceDiagnosticParams input;
+        input.Decode(params);
+        std::unordered_map<std::string, std::string> previous;
+        for (const auto &p : input.previousResultIds)
+            previous[p.uri] = p.value;
+
+        nlohmann::json items = nlohmann::json::array();
+        for (const auto &[uri, entry] : document_->GetAllEntries()) {
+            auto it = diagnosticCache_.find(uri);
+            if (it != diagnosticCache_.end() && previous.contains(uri) && previous[uri] == it->second.resultId) {
+                items.push_back(nlohmann::json{{"uri", uri},
+                                               {"version", entry.version},
+                                               {"kind", "unchanged"},
+                                               {"resultId", it->second.resultId}});
+                continue;
+            }
+            nlohmann::json diags = nlohmann::json::array();
+            for (auto &d : language_->Diagnostics(entry.text))
+                diags.push_back(d.Encode());
+            const std::string resultId = std::to_string(++diagnosticResultCounter_);
+            diagnosticCache_[uri]      = {resultId, diags};
+            items.push_back(nlohmann::json{{"uri", uri},
+                                           {"version", entry.version},
+                                           {"kind", "full"},
+                                           {"resultId", resultId},
+                                           {"items", diags}});
+        }
+        return nlohmann::json{{"items", items}};
+    }
+
 private:
     std::unique_ptr<domain::service::Lifecycle> lifecycle_{std::make_unique<domain::service::Lifecycle>()};
     std::unique_ptr<domain::service::Language>  language_{std::make_unique<domain::service::Language>()};
     std::unique_ptr<domain::entity::Document>   document_{std::make_unique<domain::entity::Document>()};
+
+    struct SemanticCacheEntry {
+        std::string           resultId;
+        std::vector<uint32_t> data;
+    };
+
+    struct DiagnosticCacheEntry {
+        std::string    resultId;
+        nlohmann::json items;
+    };
+
+    std::unordered_map<std::string, SemanticCacheEntry>   semanticCache_;
+    std::unordered_map<std::string, DiagnosticCacheEntry> diagnosticCache_;
+    int                                                   semanticResultCounter_{0};
+    int                                                   diagnosticResultCounter_{0};
+
+    static std::vector<lsp::SemanticTokensEdit> diffTokenData(const std::vector<uint32_t> &oldData,
+                                                              const std::vector<uint32_t> &newData) {
+        std::vector<lsp::SemanticTokensEdit> edits;
+        std::size_t                          prefix = 0;
+        while (prefix < oldData.size() && prefix < newData.size() && oldData[prefix] == newData[prefix])
+            ++prefix;
+        std::size_t suffix = 0;
+        while (suffix < oldData.size() - prefix && suffix < newData.size() - prefix
+               && oldData[oldData.size() - 1 - suffix] == newData[newData.size() - 1 - suffix])
+            ++suffix;
+        // 对齐到 token（5 个整数）边界，避免拆分 token
+        prefix -= prefix % 5;
+        suffix -= suffix % 5;
+        if (prefix == oldData.size() && prefix == newData.size())
+            return edits;  // 完全相同
+        lsp::SemanticTokensEdit edit;
+        edit.start       = static_cast<uint32_t>(prefix);
+        edit.deleteCount = static_cast<uint32_t>(oldData.size() - prefix - suffix);
+        if (newData.size() - prefix - suffix > 0) {
+            using Diff = std::vector<uint32_t>::difference_type;
+            edit.data  = std::vector<uint32_t>(newData.begin() + static_cast<Diff>(prefix),
+                                              newData.end() - static_cast<Diff>(suffix));
+        }
+        edits.push_back(std::move(edit));
+        return edits;
+    }
 
     // 递归将 DocumentSymbol 层次展平为 SymbolInformation（供 workspace/symbol 使用）
     static void flattenSymbols(const std::vector<lsp::DocumentSymbol> &syms,

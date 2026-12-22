@@ -43,6 +43,222 @@ public:
         return {};
     }
 
+    // ── LSP 3.18: Inline Completion（行内补全）──────────────────────────────────
+    auto InlineCompletion(const lsp::InlineCompletionParams &param, const std::string &text)
+        -> std::vector<lsp::InlineCompletionItem> {
+        const auto    *tree    = parseCached(text);
+        const uint32_t line    = static_cast<uint32_t>(param.position.line);
+        const uint32_t byteCol = toByteCol(text, line, static_cast<uint32_t>(param.position.character));
+        auto           ctx     = infra::parser::TreeSitter::DetectCompletionContext(text, line, byteCol);
+
+        lsp::CompletionList completions;
+        switch (ctx.kind) {
+            case infra::parser::CompletionKind::AttributeName:
+                completions = catalog::AttributeNameCompletions();
+                break;
+            case infra::parser::CompletionKind::AttributeValue:
+                completions = catalog::AttributeValueCompletions(ctx.attrName);
+                break;
+            case infra::parser::CompletionKind::NodeReference:
+                completions = catalog::NodeNameCompletions(ts_, tree, text);
+                break;
+            case infra::parser::CompletionKind::TopLevel:
+                completions = catalog::TopLevelCompletions(ts_, tree, text);
+                break;
+        }
+
+        // 当前行光标前已输入的部分 token，用于构造替换范围
+        const auto lineText   = infra::common::LineTextAt(text, line);
+        uint32_t   tokenStart = byteCol;
+        while (tokenStart > 0 && tokenStart <= lineText.size()) {
+            const char ch = lineText[tokenStart - 1];
+            if (std::isalnum(static_cast<unsigned char>(ch)) || ch == '_' || ch == '-' || ch == '.')
+                --tokenStart;
+            else
+                break;
+        }
+        const std::string prefix(lineText.substr(tokenStart, byteCol - tokenStart));
+
+        lsp::Range replaceRange;
+        replaceRange.start = toLspPos(text, line, tokenStart);
+        replaceRange.end   = toLspPos(text, line, byteCol);
+
+        const bool  hasSelection = param.context.selectedCompletionInfo.has_value();
+        const auto *sel          = hasSelection ? &*param.context.selectedCompletionInfo : nullptr;
+
+        std::vector<lsp::InlineCompletionItem> items;
+        for (const auto &c : completions.items) {
+            // 内联补全只提供纯文本，跳过 snippet 模板
+            if (c.insertTextFormat == lsp::InsertTextFormat::Snippet)
+                continue;
+            std::string candidate = c.insertText.empty() ? c.label : c.insertText;
+            if (sel) {
+                // 规范要求：存在选中补全项时，内联补全必须扩展其文本并使用相同 range
+                if (candidate.rfind(sel->text, 0) != 0)
+                    continue;
+            } else if (!prefix.empty() && candidate.rfind(prefix, 0) != 0) {
+                continue;
+            }
+            lsp::InlineCompletionItem item;
+            item.insertText = std::move(candidate);
+            item.filterText = c.label;
+            item.range      = sel ? sel->range : replaceRange;
+            items.push_back(std::move(item));
+            if (items.size() >= 50)
+                break;
+        }
+        return items;
+    }
+
+    // ── LSP 3.17: Inline Value（展示图统计）───────────────────────────
+    auto InlineValues(const std::string &text, const lsp::Range &range) -> std::vector<lsp::InlineValueText> {
+        auto                              tree  = parseCached(text);
+        auto                              stats = ts_.GetGraphStats(tree, text);
+        std::vector<lsp::InlineValueText> result;
+        if (stats.graphType.empty())
+            return result;
+        auto startLine = static_cast<uint32_t>(range.start.line);
+        auto endLine   = static_cast<uint32_t>(range.end.line);
+        if (stats.headerLine < startLine || stats.headerLine > endLine)
+            return result;
+        auto lines = splitLines(text);
+        if (stats.headerLine >= lines.size())
+            return result;
+        lsp::InlineValueText value;
+        value.range.start = toLspPos(text, stats.headerLine, static_cast<uint32_t>(lines[stats.headerLine].size()));
+        value.range.end   = value.range.start;
+        value.text = "  // " + std::to_string(stats.nodeCount) + " node" + (stats.nodeCount != 1 ? "s" : "") + ", "
+                   + std::to_string(stats.edgeCount) + " edge" + (stats.edgeCount != 1 ? "s" : "");
+        result.push_back(std::move(value));
+        return result;
+    }
+
+    // ── LSP 3.16: Moniker ──────────────────────────────────────────────
+    auto Monikers(uint32_t line, uint32_t col, const std::string &text) -> std::vector<lsp::Moniker> {
+        auto           tree    = parseCached(text);
+        const uint32_t byteCol = toByteCol(text, line, col);
+        const auto     atPos   = ts_.IdentifierAt(tree, text, line, byteCol);
+        if (!atPos)
+            return {};
+        lsp::Moniker moniker;
+        moniker.scheme     = "dot-ls";
+        moniker.identifier = atPos->name;
+        moniker.unique     = "document";
+        moniker.kind       = "local";
+        return {std::move(moniker)};
+    }
+
+    // ── LSP 3.16: Call Hierarchy ──────────────────────────────────────────
+    auto PrepareCallHierarchy(uint32_t line, uint32_t col, const std::string &uri, const std::string &text)
+        -> std::vector<lsp::CallHierarchyItem> {
+        auto           tree    = parseCached(text);
+        const uint32_t byteCol = toByteCol(text, line, col);
+        const auto     atPos   = ts_.IdentifierAt(tree, text, line, byteCol);
+        if (!atPos)
+            return {};
+        lsp::CallHierarchyItem item;
+        item.name   = atPos->name;
+        item.kind   = lsp::SymbolKind::Variable;
+        item.detail = "DOT identifier";
+        item.uri    = uri;
+        item.range
+            = toLspRange(text, atPos->startLine, atPos->startChar, atPos->startLine, atPos->startChar + atPos->length);
+        item.selectionRange = item.range;
+        return {std::move(item)};
+    }
+
+    // ── LSP 3.17: Type Hierarchy ──────────────────────────────────────────
+    auto PrepareTypeHierarchy(uint32_t line, uint32_t col, const std::string &uri, const std::string &text)
+        -> std::vector<lsp::TypeHierarchyItem> {
+        auto           tree    = parseCached(text);
+        const uint32_t byteCol = toByteCol(text, line, col);
+        const auto     atPos   = ts_.IdentifierAt(tree, text, line, byteCol);
+        if (!atPos)
+            return {};
+        lsp::TypeHierarchyItem item;
+        item.name   = atPos->name;
+        item.kind   = lsp::SymbolKind::Class;
+        item.detail = "DOT identifier";
+        item.uri    = uri;
+        item.range
+            = toLspRange(text, atPos->startLine, atPos->startChar, atPos->startLine, atPos->startChar + atPos->length);
+        item.selectionRange = item.range;
+        return {std::move(item)};
+    }
+
+    // ── LSP 3.16: Call Hierarchy 真实数据（基于边）────────────────────────
+    auto CallHierarchyIncoming(const lsp::CallHierarchyItem &item, const std::string &uri, const std::string &text)
+        -> nlohmann::json {
+        nlohmann::json arr   = nlohmann::json::array();
+        auto           edges = ts_.GetEdges(parseCached(text), text);
+        for (const auto &e : edges) {
+            if (e.toName != item.name)
+                continue;
+            lsp::CallHierarchyItem from;
+            from.name           = e.fromName;
+            from.kind           = lsp::SymbolKind::Variable;
+            from.uri            = uri;
+            from.range          = toLspRange(text, e.fromLine, e.fromChar, e.fromEndLine, e.fromEndChar);
+            from.selectionRange = from.range;
+            nlohmann::json call;
+            call["from"] = from.Encode();
+            call["fromRanges"]
+                = nlohmann::json::array({toLspRange(text, e.toLine, e.toChar, e.toEndLine, e.toEndChar).Encode()});
+            arr.push_back(std::move(call));
+        }
+        return arr;
+    }
+
+    auto CallHierarchyOutgoing(const lsp::CallHierarchyItem &item, const std::string &uri, const std::string &text)
+        -> nlohmann::json {
+        nlohmann::json arr   = nlohmann::json::array();
+        auto           edges = ts_.GetEdges(parseCached(text), text);
+        for (const auto &e : edges) {
+            if (e.fromName != item.name)
+                continue;
+            lsp::CallHierarchyItem to;
+            to.name           = e.toName;
+            to.kind           = lsp::SymbolKind::Variable;
+            to.uri            = uri;
+            to.range          = toLspRange(text, e.toLine, e.toChar, e.toEndLine, e.toEndChar);
+            to.selectionRange = to.range;
+            nlohmann::json call;
+            call["to"]         = to.Encode();
+            call["fromRanges"] = nlohmann::json::array(
+                {toLspRange(text, e.fromLine, e.fromChar, e.fromEndLine, e.fromEndChar).Encode()});
+            arr.push_back(std::move(call));
+        }
+        return arr;
+    }
+
+    // ── LSP 3.17: Type Hierarchy 真实数据（基于 subgraph 嵌套）───────────────
+    auto TypeHierarchySupertypes(const lsp::TypeHierarchyItem &item, const std::string &uri, const std::string &text)
+        -> std::vector<lsp::TypeHierarchyItem> {
+        auto        entries = ts_.GetDocumentSymbols(parseCached(text), text);
+        const auto *target = findSymbolEntry(entries, item.name, static_cast<uint32_t>(item.selectionRange.start.line));
+        std::vector<lsp::TypeHierarchyItem> result;
+        if (!target)
+            return result;
+        const auto *parent = findSymbolParent(entries, target);
+        if (parent && parent->kind == 3)  // subgraph
+            result.push_back(toTypeHierarchyItem(*parent, uri, text));
+        return result;
+    }
+
+    auto TypeHierarchySubtypes(const lsp::TypeHierarchyItem &item, const std::string &uri, const std::string &text)
+        -> std::vector<lsp::TypeHierarchyItem> {
+        auto        entries = ts_.GetDocumentSymbols(parseCached(text), text);
+        const auto *target = findSymbolEntry(entries, item.name, static_cast<uint32_t>(item.selectionRange.start.line));
+        std::vector<lsp::TypeHierarchyItem> result;
+        if (!target)
+            return result;
+        for (const auto &child : target->children) {
+            if (child.kind == 3)  // subgraph
+                result.push_back(toTypeHierarchyItem(child, uri, text));
+        }
+        return result;
+    }
+
     // ── Hover ────────────────────────────────────────────────────────────────
     auto Hover(uint32_t line, uint32_t col, const std::string &text) -> lsp::Hover {
         const uint32_t    byteCol = toByteCol(text, line, col);
@@ -169,6 +385,46 @@ public:
             result.push_back(std::move(loc));
         }
         return result;
+    }
+
+    // ── 跨文档引用 / 重命名辅助 ────────────────────────────────────────────
+    auto IdentifierAtPos(uint32_t line, uint32_t col, const std::string &text) -> std::optional<std::string> {
+        auto           tree    = parseCached(text);
+        const uint32_t byteCol = toByteCol(text, line, col);
+        const auto     atPos   = ts_.IdentifierAt(tree, text, line, byteCol);
+        if (!atPos)
+            return std::nullopt;
+        return atPos->name;
+    }
+
+    auto ReferencesByName(const std::string &name, const std::string &uri, const std::string &text)
+        -> std::vector<lsp::Location> {
+        auto                       tree = parseCached(text);
+        std::vector<lsp::Location> result;
+        for (const auto &id : ts_.GetIdentifiers(tree, text)) {
+            if (id.name != name)
+                continue;
+            lsp::Location loc;
+            loc.uri   = uri;
+            loc.range = toLspRange(text, id.startLine, id.startChar, id.startLine, id.startChar + id.length);
+            result.push_back(std::move(loc));
+        }
+        return result;
+    }
+
+    auto RenameByName(const std::string &name, const std::string &newName, const std::string &text)
+        -> std::vector<lsp::TextEdit> {
+        auto                       tree = parseCached(text);
+        std::vector<lsp::TextEdit> edits;
+        for (const auto &id : ts_.GetIdentifiers(tree, text)) {
+            if (id.name != name)
+                continue;
+            lsp::TextEdit te;
+            te.range   = toLspRange(text, id.startLine, id.startChar, id.startLine, id.startChar + id.length);
+            te.newText = newName;
+            edits.push_back(std::move(te));
+        }
+        return edits;
     }
 
     // ── Semantic Tokens（全文）──────────────────────────────────────────────
@@ -313,13 +569,41 @@ public:
     }
 
     // ── Code Action（格式化 + 关键字规范化）────────────────────────────────────
-    auto CodeActions(const std::string &uri, const std::string &text, const lsp::Range & /*range*/) -> nlohmann::json {
+    auto CodeActions(const std::string &uri, const std::string &text, const lsp::Range &range) -> nlohmann::json {
         nlohmann::json arr = nlohmann::json::array();
 
+        // ── QuickFix：修正有向/无向边方向不匹配 ───────────────────────────
+        for (auto &diag : Diagnostics(text)) {
+            const bool overlaps = diag.range.start.line <= range.end.line && diag.range.end.line >= range.start.line;
+            if (!overlaps)
+                continue;
+            std::string replacement;
+            if (diag.message.find("Undirected edge '--'") != std::string::npos)
+                replacement = "->";
+            else if (diag.message.find("Directed edge '->'") != std::string::npos)
+                replacement = "--";
+            else
+                continue;
+
+            lsp::WorkspaceEdit edit;
+            lsp::TextEdit      te;
+            te.range          = diag.range;
+            te.newText        = replacement;
+            edit.changes[uri] = {std::move(te)};
+
+            nlohmann::json action;
+            action["title"]       = replacement == "->" ? "Change edge to '->'" : "Change edge to '--'";
+            action["kind"]        = "quickfix";
+            action["isPreferred"] = true;
+            action["diagnostics"] = nlohmann::json::array({diag.Encode()});
+            action["edit"]        = edit.Encode();
+            arr.push_back(std::move(action));
+        }
+
+        // ── Source：格式化整个文档 ───────────────────────────────────────
         infra::formatter::FormattingOptions opts;
         auto                                formatted = infra::formatter::DotFormatter::Format(text, opts);
         if (!formatted.empty() && formatted != text) {
-            // "Format Document" action
             lsp::WorkspaceEdit edit;
             lsp::TextEdit      te;
             te.range          = wholeDocRange(text);
@@ -353,8 +637,8 @@ public:
         lsp::InlayHint hint;
         hint.position = toLspPos(text, stats.headerLine, static_cast<uint32_t>(lines[stats.headerLine].size()));
         hint.label    = "  // " + std::to_string(stats.nodeCount) + " node" + (stats.nodeCount != 1 ? "s" : "") + ", "
-                      + std::to_string(stats.edgeCount) + " edge" + (stats.edgeCount != 1 ? "s" : "");
-        hint.kind     = lsp::InlayHintKind::Parameter;
+                   + std::to_string(stats.edgeCount) + " edge" + (stats.edgeCount != 1 ? "s" : "");
+        hint.kind        = lsp::InlayHintKind::Parameter;
         hint.paddingLeft = true;
         result.push_back(std::move(hint));
         return result;
@@ -436,7 +720,9 @@ public:
         // （而非像 splitLines 那样切分整篇文档），避免大文件下不必要的开销。
         uint32_t line     = static_cast<uint32_t>(range.start.line);
         auto     lineText = infra::common::LineTextAt(text, line);
-        uint32_t byteCol  = infra::common::Utf16ToUtf8Byte(lineText, static_cast<uint32_t>(range.start.character));
+        uint32_t byteCol  = infra::common::PositionToByte(lineText,
+                                                         static_cast<uint32_t>(range.start.character),
+                                                         infra::common::NegotiatedPositionEncoding());
         bool     quoted   = byteCol < lineText.size() && lineText[byteCol] == '"';
         return catalog::ColorPresentations(color, quoted);
     }
@@ -530,6 +816,67 @@ public:
         return {std::move(edit)};
     }
 
+    // ── LSP 3.18: Ranges Formatting（一次格式化多个区间）─────────────────
+    auto RangesFormatting(const std::string                         &text,
+                          const std::vector<lsp::Range>             &ranges,
+                          const infra::formatter::FormattingOptions &opts) -> std::vector<lsp::TextEdit> {
+        if (ranges.empty())
+            return {};
+        auto formatted = infra::formatter::DotFormatter::Format(text, opts);
+        if (formatted.empty())
+            return {};
+        auto origLines = splitLines(text);
+        auto fmtLines  = splitLines(formatted);
+        if (origLines.empty() || fmtLines.empty())
+            return {};
+
+        struct LineRange {
+            std::size_t start;
+            std::size_t end;
+        };
+
+        std::vector<LineRange> lineRanges;
+        for (const auto &r : ranges) {
+            std::size_t s = static_cast<std::size_t>(r.start.line);
+            std::size_t e = static_cast<std::size_t>(r.end.line);
+            if (s >= origLines.size())
+                continue;
+            if (e >= origLines.size())
+                e = origLines.size() - 1;
+            if (e < s)
+                continue;
+            lineRanges.push_back({s, e});
+        }
+        std::sort(lineRanges.begin(), lineRanges.end(), [](const LineRange &a, const LineRange &b) {
+            return a.start < b.start || (a.start == b.start && a.end < b.end);
+        });
+
+        std::vector<lsp::TextEdit> edits;
+        bool                       hasLast = false;
+        std::size_t                lastEnd = 0;
+        for (const auto &lr : lineRanges) {
+            if (hasLast && lr.start <= lastEnd)
+                continue;  // 跳过重叠区间
+            const std::size_t fmtEnd = std::min(lr.end, fmtLines.size() - 1);
+            std::string       newText;
+            for (std::size_t i = lr.start; i <= fmtEnd; ++i) {
+                newText += fmtLines[i];
+                if (i < fmtEnd)
+                    newText += '\n';
+            }
+            lsp::TextEdit edit;
+            edit.range.start.line      = static_cast<uint32_t>(lr.start);
+            edit.range.start.character = 0;
+            edit.range.end
+                = toLspPos(text, static_cast<uint32_t>(lr.end), static_cast<uint32_t>(origLines[lr.end].size()));
+            edit.newText = std::move(newText);
+            edits.push_back(std::move(edit));
+            lastEnd = lr.end;
+            hasLast = true;
+        }
+        return edits;
+    }
+
 private:
     infra::parser::TreeSitter ts_;
 
@@ -548,6 +895,45 @@ private:
             lastText_ = text;
         }
         return lastTree_.get();
+    }
+
+    // ── Type Hierarchy 辅助：在 SymbolEntry 树中定位符号 / 父节点 ──────────────
+    static auto findSymbolEntry(const std::vector<infra::parser::SymbolEntry> &entries,
+                                const std::string                             &name,
+                                uint32_t line) -> const infra::parser::SymbolEntry * {
+        for (const auto &e : entries) {
+            if (e.name == name && e.selLine <= line && line <= e.selEndLine)
+                return &e;
+            if (const auto *r = findSymbolEntry(e.children, name, line))
+                return r;
+        }
+        return nullptr;
+    }
+
+    static auto findSymbolParent(const std::vector<infra::parser::SymbolEntry> &entries,
+                                 const infra::parser::SymbolEntry              *target,
+                                 const infra::parser::SymbolEntry              *parent = nullptr)
+        -> const infra::parser::SymbolEntry * {
+        for (const auto &e : entries) {
+            if (&e == target)
+                return parent;
+            if (const auto *r = findSymbolParent(e.children, target, &e))
+                return r;
+        }
+        return nullptr;
+    }
+
+    static auto toTypeHierarchyItem(const infra::parser::SymbolEntry &e,
+                                    const std::string                &uri,
+                                    const std::string                &text) -> lsp::TypeHierarchyItem {
+        lsp::TypeHierarchyItem item;
+        item.name           = e.name;
+        item.kind           = lsp::SymbolKind::Class;
+        item.detail         = "DOT subgraph";
+        item.uri            = uri;
+        item.range          = toLspRange(text, e.startLine, e.startChar, e.endLine, e.endChar);
+        item.selectionRange = toLspRange(text, e.selLine, e.selChar, e.selEndLine, e.selEndChar);
+        return item;
     }
 
     // ── SymbolEntry → lsp::DocumentSymbol（byte 偏移转换为 LSP 要求的 UTF-16）──
@@ -581,13 +967,18 @@ private:
 
     // ── UTF-16 ↔ 字节偏移转换（LSP 协议边界）────────────────────────────────
     // 将客户端传入的 UTF-16 code unit 列偏移转换为内部处理使用的 UTF-8 字节偏移。
-    static uint32_t toByteCol(const std::string &text, uint32_t line, uint32_t utf16Col) {
-        return infra::common::Utf16ToUtf8Byte(infra::common::LineTextAt(text, line), utf16Col);
+    static uint32_t toByteCol(const std::string &text, uint32_t line, uint32_t clientCol) {
+        return infra::common::PositionToByte(infra::common::LineTextAt(text, line),
+                                             clientCol,
+                                             infra::common::NegotiatedPositionEncoding());
     }
 
-    // 将内部（tree-sitter / 字节偏移）位置转换为 LSP 要求的 UTF-16 Position。
+    // 将内部（tree-sitter / 字节偏移）位置转换为 LSP Position（编码按协商结果）。
     static lsp::Position toLspPos(const std::string &text, uint32_t line, uint32_t byteCol) {
-        return lsp::Position{line, infra::common::Utf8ByteToUtf16(infra::common::LineTextAt(text, line), byteCol)};
+        return lsp::Position{line,
+                             infra::common::ByteToPosition(infra::common::LineTextAt(text, line),
+                                                           byteCol,
+                                                           infra::common::NegotiatedPositionEncoding())};
     }
 
     // 将内部（字节偏移）范围转换为 LSP 要求的 UTF-16 Range。
@@ -627,12 +1018,13 @@ private:
         encoded.reserve(tokens.size() * 5);
         uint32_t prevLine = 0, prevChar = 0;
         for (const auto &tok : tokens) {
-            auto     line      = infra::common::LineTextAt(text, tok.line);
-            uint32_t u16Col    = infra::common::Utf8ByteToUtf16(line, tok.col);
-            uint32_t u16EndCol = infra::common::Utf8ByteToUtf16(line, tok.col + tok.len);
-            uint32_t u16Len    = u16EndCol - u16Col;
-            uint32_t dl        = tok.line - prevLine;
-            uint32_t dc        = (dl == 0) ? u16Col - prevChar : u16Col;
+            auto     line   = infra::common::LineTextAt(text, tok.line);
+            uint32_t u16Col = infra::common::ByteToPosition(line, tok.col, infra::common::NegotiatedPositionEncoding());
+            uint32_t u16EndCol
+                = infra::common::ByteToPosition(line, tok.col + tok.len, infra::common::NegotiatedPositionEncoding());
+            uint32_t u16Len = u16EndCol - u16Col;
+            uint32_t dl     = tok.line - prevLine;
+            uint32_t dc     = (dl == 0) ? u16Col - prevChar : u16Col;
             encoded.insert(encoded.end(), {dl, dc, u16Len, tok.type, tok.mod});
             prevLine = tok.line;
             prevChar = u16Col;

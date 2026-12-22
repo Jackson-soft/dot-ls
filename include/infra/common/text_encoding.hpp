@@ -11,6 +11,7 @@
 // 本文件提供两者之间的转换，只应在 LSP 协议边界（收到 Position 时 / 构造
 // Range、Position 返回给客户端时）调用；内部处理仍然全程使用字节偏移。
 
+#include <algorithm>
 #include <cstdint>
 #include <string_view>
 
@@ -83,6 +84,68 @@ inline uint32_t Utf16ToUtf8Byte(std::string_view line, uint32_t utf16Offset) {
         byte += len;
     }
     return byte;
+}
+
+// ── LSP 3.17 位置编码协商（utf-8 / utf-16 / utf-32）──────────────────────────
+
+enum class PositionEncoding { Utf8, Utf16, Utf32 };
+
+// 进程级协商结果；由 initialize 握手时确定，默认 utf-16。
+inline PositionEncoding &NegotiatedPositionEncoding() {
+    static PositionEncoding encoding = PositionEncoding::Utf16;
+    return encoding;
+}
+
+// UTF-8 字节偏移 → Unicode 码点偏移
+inline uint32_t Utf8ByteToCodepoint(std::string_view line, uint32_t byteOffset) {
+    uint32_t byte = 0, cp = 0;
+    while (byte < byteOffset && byte < line.size()) {
+        uint32_t len = Utf8SequenceLength(static_cast<unsigned char>(line[byte]));
+        if (byte + len > line.size())
+            len = 1;
+        byte += len;
+        ++cp;
+    }
+    return cp;
+}
+
+// Unicode 码点偏移 → UTF-8 字节偏移
+inline uint32_t CodepointToUtf8Byte(std::string_view line, uint32_t cpOffset) {
+    uint32_t byte = 0, cp = 0;
+    while (cp < cpOffset && byte < line.size()) {
+        uint32_t len = Utf8SequenceLength(static_cast<unsigned char>(line[byte]));
+        if (byte + len > line.size())
+            len = 1;
+        byte += len;
+        ++cp;
+    }
+    return byte;
+}
+
+// 客户端位置编码偏移 → UTF-8 字节偏移
+inline uint32_t PositionToByte(std::string_view line, uint32_t offset, PositionEncoding enc) {
+    switch (enc) {
+        case PositionEncoding::Utf8:
+            return std::min<uint32_t>(offset, static_cast<uint32_t>(line.size()));
+        case PositionEncoding::Utf32:
+            return CodepointToUtf8Byte(line, offset);
+        case PositionEncoding::Utf16:
+        default:
+            return Utf16ToUtf8Byte(line, offset);
+    }
+}
+
+// UTF-8 字节偏移 → 客户端位置编码偏移
+inline uint32_t ByteToPosition(std::string_view line, uint32_t byteOffset, PositionEncoding enc) {
+    switch (enc) {
+        case PositionEncoding::Utf8:
+            return std::min<uint32_t>(byteOffset, static_cast<uint32_t>(line.size()));
+        case PositionEncoding::Utf32:
+            return Utf8ByteToCodepoint(line, byteOffset);
+        case PositionEncoding::Utf16:
+        default:
+            return Utf8ByteToUtf16(line, byteOffset);
+    }
 }
 
 }  // namespace infra::common
