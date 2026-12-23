@@ -3,6 +3,7 @@
 // 用户界面层
 
 #include "application/app.hpp"
+#include "infra/common/cancel.hpp"
 #include "infra/common/ring_buffer.hpp"
 #include "jsonrpc/request.hpp"
 #include "jsonrpc/response.hpp"
@@ -12,18 +13,23 @@
 #include <array>
 #include <boost/asio.hpp>
 #include <boost/asio/awaitable.hpp>
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/detached.hpp>
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/pool/object_pool.hpp>
+#include <condition_variable>
 #include <cstdlib>
 #include <deque>
 #include <format>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <print>
 #include <span>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 
@@ -52,16 +58,27 @@ using StdioStream = boost::asio::posix::stream_descriptor;
 class Server {
 public:
     explicit Server(boost::asio::io_context &ioCtx)
+        : io_(ioCtx),
 #ifdef _WIN32
-        : stdin_(ioCtx, ::GetStdHandle(STD_INPUT_HANDLE)), stdout_(ioCtx, ::GetStdHandle(STD_OUTPUT_HANDLE))
+          stdin_(ioCtx, ::GetStdHandle(STD_INPUT_HANDLE)), stdout_(ioCtx, ::GetStdHandle(STD_OUTPUT_HANDLE))
 #else
-        : stdin_(ioCtx, ::dup(STDIN_FILENO)), stdout_(ioCtx, ::dup(STDOUT_FILENO))
+          stdin_(ioCtx, ::dup(STDIN_FILENO)), stdout_(ioCtx, ::dup(STDOUT_FILENO))
 #endif
     {
         enroll();
+        worker_ = std::thread([this] {
+            WorkerLoop();
+        });
     }
 
     ~Server() {
+        {
+            std::lock_guard lk(queueMutex_);
+            stopWorker_ = true;
+        }
+        workerCv_.notify_all();
+        if (worker_.joinable())
+            worker_.join();
         Close();
     }
 
@@ -69,8 +86,9 @@ public:
         try {
             while (true) {
                 if (auto message = co_await read(); !message.empty()) {
-                    dispatch(message);
-                    co_await flushTx();
+                    if (TryHandleCancel(message))
+                        continue;
+                    EnqueueWork(std::move(message));
                 }
             }
         } catch (const boost::system::system_error &e) {
@@ -115,6 +133,7 @@ private:
 
     // shutdown: 标记服务端准备退出，返回 null（等 exit 通知再真正退出）
     auto Shutdown(const nlohmann::json & /*params*/) -> nlohmann::json {
+        UnregisterFileWatchers();
         state_ = State::ShuttingDown;
         return nullptr;  // LSP 规范要求 shutdown 结果为 null
     }
@@ -143,7 +162,7 @@ private:
         if (onResponse)
             pendingServerRequests_[id] = std::move(onResponse);
         const std::string body = req.dump();
-        txQueue_.push_back(std::format("{}{}{}{}", lsp::HeaderLen, body.size(), lsp::Delimiter, body));
+        enqueueTx(std::format("{}{}{}{}", lsp::HeaderLen, body.size(), lsp::Delimiter, body));
     }
 
     // ── 辅助：处理客户端发回的响应消息（服务端主动请求的回包）─────────
@@ -167,20 +186,96 @@ private:
         sendServerRequest("workspace/textDocumentContent/refresh", nlohmann::json{{"uri", uri}});
     }
 
+    // ── 辅助：动态注册文件监听器（LSP 3.16 dynamic registration）────────────
+    void RegisterFileWatchers() {
+        nlohmann::json watchers = nlohmann::json::array();
+        watchers.push_back(nlohmann::json{{"globPattern", "**/*.dot"}, {"kind", 7}});
+        nlohmann::json registration;
+        registration["id"]              = "dot-ls-watch-dot-files";
+        registration["method"]          = "workspace/didChangeWatchedFiles";
+        registration["registerOptions"] = nlohmann::json{{"watchers", watchers}};
+        nlohmann::json params;
+        params["registrations"] = nlohmann::json::array({registration});
+        sendServerRequest("client/registerCapability", params);
+        fileWatcherRegistered_ = true;
+    }
+
+    // ── 辅助：反注册文件监听器（shutdown 时发送）───────────────────────────
+    void UnregisterFileWatchers() {
+        if (!fileWatcherRegistered_)
+            return;
+        nlohmann::json unregistration;
+        unregistration["id"]     = "dot-ls-watch-dot-files";
+        unregistration["method"] = "workspace/didChangeWatchedFiles";
+        nlohmann::json params;
+        params["unregisterations"] = nlohmann::json::array({unregistration});
+        sendServerRequest("client/unregisterCapability", params);
+        fileWatcherRegistered_ = false;
+    }
+
+    // ── 辅助：请求客户端刷新各类派生数据（LSP 3.16/3.17 workspace/*/refresh）──
+    void RequestDiagnosticRefresh() {
+        if (clientDiagnosticRefresh_)
+            sendServerRequest("workspace/diagnostic/refresh", nlohmann::json::object());
+    }
+
+    void RequestRefreshes() {
+        RequestDiagnosticRefresh();
+        if (clientSemanticTokensRefresh_)
+            sendServerRequest("workspace/semanticTokens/refresh", nlohmann::json::object());
+        if (clientInlayHintRefresh_)
+            sendServerRequest("workspace/inlayHint/refresh", nlohmann::json::object());
+        if (clientCodeLensRefresh_)
+            sendServerRequest("workspace/codeLens/refresh", nlohmann::json::object());
+        if (clientInlineValueRefresh_)
+            sendServerRequest("workspace/inlineValue/refresh", nlohmann::json::object());
+    }
+
+    // ── 辅助：请求客户端工作区配置（LSP 3.16 workspace/configuration）─────────
+    void RequestWorkspaceConfiguration() {
+        nlohmann::json item;
+        item["section"] = "dot-ls";
+        nlohmann::json params;
+        params["items"] = nlohmann::json::array({item});
+        sendServerRequest("workspace/configuration", params, [this](const nlohmann::json &msg) {
+            if (!msg.contains("result") || !msg["result"].is_array() || msg["result"].empty())
+                return;
+            app_->ApplySettings(msg["result"][0]);
+        });
+    }
+
+    // ── 辅助：发送 $/logTrace（当客户端通过 $/setTrace 启用 trace 时）──────────
+    void SendTrace(std::string_view message, std::string_view verbose = {}) {
+        nlohmann::json params;
+        params["message"] = std::string(message);
+        if (!verbose.empty())
+            params["verbose"] = std::string(verbose);
+        sendNotification("$/logTrace", params);
+    }
+
     // ── 辅助：发送服务端主动通知 ────────────────────────────────────────────────────────
+    // ── 辅助：发送服务端主动通知 ────────────────────────────────────────
     void sendNotification(const std::string &method, const nlohmann::json &params) {
         nlohmann::json notif;
         notif["jsonrpc"]       = "2.0";
         notif["method"]        = method;
         notif["params"]        = params;
         const std::string body = notif.dump();
-        txQueue_.push_back(std::format("{}{}{}{}", lsp::HeaderLen, body.size(), lsp::Delimiter, body));
+        enqueueTx(std::format("{}{}{}{}", lsp::HeaderLen, body.size(), lsp::Delimiter, body));
+    }
+
+    // ── 辅助：发送 $/progress 工作进度通知 ─────────────────────────────
+    void sendProgress(const nlohmann::json &token, const nlohmann::json &value) {
+        nlohmann::json params;
+        params["token"] = token;
+        params["value"] = value;
+        sendNotification("$/progress", params);
     }
 
     // ── 将格式化响应追加到发送队列 ──────────────────────────────────────────────
     void sendResponse(uranus::jsonrpc::Response *output) {
         const auto body = output->String();
-        txQueue_.push_back(std::format("{}{}{}{}", lsp::HeaderLen, body.size(), lsp::Delimiter, body));
+        enqueueTx(std::format("{}{}{}{}", lsp::HeaderLen, body.size(), lsp::Delimiter, body));
     }
 
     // ── 辅助：发送错误响应 ────────────────────────────────────────────────────────
@@ -192,12 +287,50 @@ private:
         response_.destroy(output);
     }
 
-    // ── 辅助：将 txQueue_ 中的消息依次刷入 stdout ────────────────────────────
-    auto flushTx() -> boost::asio::awaitable<void> {
-        while (!txQueue_.empty()) {
-            const auto &msg = txQueue_.front();
-            co_await boost::asio::async_write(stdout_, boost::asio::buffer(msg), boost::asio::use_awaitable);
-            txQueue_.pop_front();
+    // ── 辅助：线程安全地入队待发送消息，并在 IO 线程上触发刷出 ──────────────
+    void enqueueTx(std::string msg) {
+        bool needPost = false;
+        {
+            std::lock_guard lk(txMutex_);
+            txQueue_.push_back(std::move(msg));
+            if (!flushing_) {
+                flushing_ = true;
+                needPost  = true;
+            }
+        }
+        if (needPost) {
+            boost::asio::post(io_.get_executor(), [this] {
+                boost::asio::co_spawn(io_, FlushLoop(), boost::asio::detached);
+            });
+        }
+    }
+
+    // ── 将 txQueue_ 中的消息依次刷入 stdout（仅在 IO 线程上运行）─────────────
+    auto FlushLoop() -> boost::asio::awaitable<void> {
+        try {
+            for (;;) {
+                std::string msg;
+                {
+                    std::lock_guard lk(txMutex_);
+                    if (txQueue_.empty()) {
+                        flushing_ = false;
+                        co_return;
+                    }
+                    msg = std::move(txQueue_.front());
+                    txQueue_.pop_front();
+                }
+                co_await boost::asio::async_write(stdout_, boost::asio::buffer(msg), boost::asio::use_awaitable);
+            }
+        } catch (const boost::system::system_error &e) {
+            {
+                std::lock_guard lk(txMutex_);
+                flushing_ = false;
+            }
+            if (e.code() != boost::asio::error::eof && e.code() != boost::asio::error::operation_aborted
+                && e.code() != boost::asio::error::broken_pipe) {
+                std::print(stderr, "[dot-ls] write error: {}\n", e.what());
+            }
+            Close();
         }
     }
 
@@ -374,29 +507,39 @@ private:
         handler_.emplace("workspace/diagnostic", [app = app_](const nlohmann::json &params) {
             return app->WorkspaceDiagnostic(params);
         });
-        handler_.emplace("textDocument/willSaveWaitUntil", [](const nlohmann::json &) {
-            return nlohmann::json::array();
+        handler_.emplace("textDocument/willSaveWaitUntil", [app = app_](const nlohmann::json &params) {
+            return app->WillSaveWaitUntil(params);
         });
         handler_.emplace("workspace/willCreateFiles", [](const nlohmann::json &) {
             return nlohmann::json(nullptr);
         });
-        handler_.emplace("workspace/willRenameFiles", [](const nlohmann::json &) {
-            return nlohmann::json(nullptr);
+        handler_.emplace("workspace/willRenameFiles", [app = app_](const nlohmann::json &params) {
+            return app->WillRenameFiles(params);
         });
         handler_.emplace("workspace/willDeleteFiles", [](const nlohmann::json &) {
             return nlohmann::json(nullptr);
         });
+        handler_.emplace("workspace/didRenameFiles", [app = app_](const nlohmann::json &params) {
+            return app->DidRenameFiles(params);
+        });
+        handler_.emplace("workspace/didDeleteFiles", [app = app_](const nlohmann::json &params) {
+            return app->DidDeleteFiles(params);
+        });
+        handler_.emplace("$/setTrace", [this](const nlohmann::json &params) {
+            if (params.contains("value") && params["value"].is_string())
+                traceLevel_ = params["value"].template get<std::string>();
+            return nlohmann::json{};
+        });
+        handler_.emplace("workspace/didChangeConfiguration", [app = app_](const nlohmann::json &params) {
+            return app->DidChangeConfiguration(params);
+        });
         // ── 协议合规：收到但无需处理的通知 ──────────────────────────────────
         for (const auto *noop : {"$/cancelRequest",
-                                 "$/setTrace",
                                  "$/logTrace",
                                  "workspace/didChangeWatchedFiles",
-                                 "workspace/didChangeConfiguration",
                                  "textDocument/willSave",
                                  "workspace/didChangeWorkspaceFolders",
-                                 "workspace/didCreateFiles",
-                                 "workspace/didRenameFiles",
-                                 "workspace/didDeleteFiles"}) {
+                                 "workspace/didCreateFiles"}) {
             handler_.emplace(noop, [](const nlohmann::json &) {
                 return nlohmann::json{};
             });
@@ -477,6 +620,77 @@ private:
         return body;
     }
 
+    // ── 工作线程：顺序处理请求，IO 线程只负责读取和取消通知 ──────────────
+    void EnqueueWork(std::string body) {
+        {
+            std::lock_guard lk(queueMutex_);
+            workQueue_.push_back(std::move(body));
+        }
+        workerCv_.notify_one();
+    }
+
+    void WorkerLoop() {
+        for (;;) {
+            std::string body;
+            {
+                std::unique_lock lk(queueMutex_);
+                workerCv_.wait(lk, [this] {
+                    return stopWorker_ || !workQueue_.empty();
+                });
+                if (stopWorker_ && workQueue_.empty())
+                    return;
+                body = std::move(workQueue_.front());
+                workQueue_.pop_front();
+            }
+            dispatch(body);
+        }
+    }
+
+    static auto IdKeyFromJson(const nlohmann::json &id) -> std::string {
+        if (id.is_number_integer())
+            return "i:" + std::to_string(id.template get<long long>());
+        if (id.is_string())
+            return "s:" + id.template get<std::string>();
+        return {};
+    }
+
+    static auto IdKeyFromId(const uranus::jsonrpc::Id &id) -> std::string {
+        if (std::holds_alternative<int>(id))
+            return "i:" + std::to_string(std::get<int>(id));
+        if (std::holds_alternative<std::string>(id))
+            return "s:" + std::get<std::string>(id);
+        return {};
+    }
+
+    // 在 IO 线程上快速识别并处理 $/cancelRequest 通知
+    bool TryHandleCancel(const std::string &body) {
+        if (body.find("$/cancelRequest") == std::string::npos)
+            return false;
+        nlohmann::json msg;
+        try {
+            msg = nlohmann::json::parse(body);
+        } catch (const std::exception &) {
+            return false;
+        }
+        if (!msg.is_object() || !msg.contains("method") || !msg["method"].is_string()
+            || msg["method"].template get<std::string>() != "$/cancelRequest")
+            return false;
+        if (msg.contains("params") && msg["params"].is_object() && msg["params"].contains("id"))
+            infra::common::CancelRequest(IdKeyFromJson(msg["params"]["id"]));
+        return true;
+    }
+
+    // RAII：请求处理结束时清理取消状态
+    struct CancellationGuard {
+        bool active{false};
+        CancellationGuard() = default;
+
+        ~CancellationGuard() {
+            if (active)
+                infra::common::EndRequest();
+        }
+    };
+
     // ── 分发并处理一条消息（同步；响应写入 txBuf_，由 flushTx() 统一刷出） ──────────
     // RAII 守卫：确保 Request 对象无论正常返回、提前 return 还是异常抛出，都会被归还对象池，
     // 避免早期实现中"抛异常路径下 request_.destroy 被跳过"导致的 object_pool 泄漏。
@@ -521,6 +735,19 @@ private:
         const auto &id             = request->GetId();
         const bool  isNotification = request->IsNotification();
 
+        CancellationGuard cancelGuard;
+        if (!isNotification) {
+            infra::common::BeginRequest(IdKeyFromId(id));
+            cancelGuard.active = true;
+        }
+
+        if (traceLevel_ != "off") {
+            if (traceLevel_ == "verbose")
+                SendTrace(std::string("Received ") + method, body);
+            else
+                SendTrace(std::string("Received ") + method);
+        }
+
         // ── 生命周期守卫 ──────────────────────────────────────────────────────────
 
         // 服务端未初始化时只允许 initialize
@@ -544,7 +771,39 @@ private:
         // 一旦抛出异常需要转换为 JSON-RPC 错误响应，而不是让异常穿透协程导致整个进程崩溃。
         try {
             if (const auto it = handler_.find(method); it != handler_.end()) {
+                // 工作进度（$/progress）：
+                //  - 若客户端为请求提供了 workDoneToken，直接使用该 token；
+                //  - 否则若客户端支持 window.workDoneProgress，主动创建 token。
+                bool           withProgress = false;
+                nlohmann::json progressToken;
+                if (method == "textDocument/diagnostic" || method == "workspace/diagnostic") {
+                    if (request->Params().contains("workDoneToken")) {
+                        progressToken = request->Params()["workDoneToken"];
+                        withProgress  = true;
+                    } else if (clientWorkDoneProgressCreate_) {
+                        progressToken = "dot-ls-progress-" + std::to_string(++progressTokenCounter_);
+                        sendServerRequest("window/workDoneProgress/create", nlohmann::json{{"token", progressToken}});
+                        withProgress = true;
+                    }
+                }
+                if (withProgress) {
+                    sendProgress(
+                        progressToken,
+                        nlohmann::json{{"kind", "begin"}, {"title", "dot-ls: " + method}, {"cancellable", false}});
+                }
                 auto result = it->second(request->Params());
+                if (withProgress)
+                    sendProgress(progressToken, nlohmann::json{{"kind", "end"}});
+                if (method == "initialized") {
+                    if (clientWatchesDynamicRegistration_)
+                        RegisterFileWatchers();
+                    if (clientConfigurationSupport_)
+                        RequestWorkspaceConfiguration();
+                }
+                if (method == "workspace/didChangeConfiguration")
+                    RequestRefreshes();
+                if (method == "workspace/didChangeWatchedFiles")
+                    RequestDiagnosticRefresh();
 
                 // initialize 成功后推进状态，并记录客户端是否支持 textDocumentContent
                 if (method == "initialize") {
@@ -554,6 +813,38 @@ private:
                         if (caps.contains("workspace") && caps["workspace"].is_object()
                             && caps["workspace"].contains("textDocumentContent")) {
                             clientTextDocumentContentSupport_ = true;
+                        }
+                        if (caps.contains("workspace") && caps["workspace"].is_object()
+                            && caps["workspace"].contains("didChangeWatchedFiles")
+                            && caps["workspace"]["didChangeWatchedFiles"].is_object()
+                            && caps["workspace"]["didChangeWatchedFiles"].contains("dynamicRegistration")
+                            && caps["workspace"]["didChangeWatchedFiles"]["dynamicRegistration"].is_boolean()) {
+                            clientWatchesDynamicRegistration_
+                                = caps["workspace"]["didChangeWatchedFiles"]["dynamicRegistration"]
+                                      .template get<bool>();
+                        }
+                        if (caps.contains("workspace") && caps["workspace"].is_object()
+                            && caps["workspace"].contains("configuration")
+                            && caps["workspace"]["configuration"].is_boolean()) {
+                            clientConfigurationSupport_ = caps["workspace"]["configuration"].template get<bool>();
+                        }
+                        if (caps.contains("workspace") && caps["workspace"].is_object()) {
+                            const auto &ws   = caps["workspace"];
+                            const auto  flag = [&](const char *key) -> bool {
+                                return ws.contains(key) && ws[key].is_object() && ws[key].contains("refreshSupport")
+                                    && ws[key]["refreshSupport"].is_boolean()
+                                    && ws[key]["refreshSupport"].template get<bool>();
+                            };
+                            clientDiagnosticRefresh_     = flag("diagnostics");
+                            clientSemanticTokensRefresh_ = flag("semanticTokens");
+                            clientInlayHintRefresh_      = flag("inlayHint");
+                            clientCodeLensRefresh_       = flag("codeLens");
+                            clientInlineValueRefresh_    = flag("inlineValue");
+                        }
+                        if (caps.contains("window") && caps["window"].is_object()
+                            && caps["window"].contains("workDoneProgress")
+                            && caps["window"]["workDoneProgress"].is_boolean()) {
+                            clientWorkDoneProgressCreate_ = caps["window"]["workDoneProgress"].template get<bool>();
                         }
                     }
                     state_ = State::Running;
@@ -565,13 +856,17 @@ private:
                     result = nullptr;  // LSP 规范：executeCommand 本身返回 null
                 }
 
-                // 仅对有 id 的请求（非通知）发送响应
+                // 仅对有 id 的请求（非通知）发送响应；若处理期间被取消则返回 RequestCancelled
                 if (!isNotification) {
-                    auto *const output = response_.construct();
-                    output->SetId(id);
-                    output->SetResult(result);
-                    sendResponse(output);
-                    response_.destroy(output);
+                    if (infra::common::IsCanceled()) {
+                        sendError(id, -32800, "Request cancelled");
+                    } else {
+                        auto *const output = response_.construct();
+                        output->SetId(id);
+                        output->SetResult(result);
+                        sendResponse(output);
+                        response_.destroy(output);
+                    }
                 }
             } else if (!isNotification) {
                 // 未知方法：-32601 MethodNotFound
@@ -619,10 +914,18 @@ private:
     }
 
     // ── 成员 ──────────────────────────────────────────────────────────────────────
+    boost::asio::io_context          &io_;              // 用于从工作线程投递刷出任务
     StdioStream                       stdin_;           // 标准输入
     StdioStream                       stdout_;          // 标准输出
     infra::common::RingBuffer<char>   rxBuf_{1 << 20};  // 1 MB 接收环形缓冲区
     std::deque<std::string>           txQueue_{};       // 发送消息队列（无容量上限）
+    std::mutex                        txMutex_;         // 保护 txQueue_ / flushing_
+    bool                              flushing_{false};
+    std::thread                       worker_;  // 请求处理工作线程
+    std::mutex                        queueMutex_;
+    std::condition_variable           workerCv_;
+    std::deque<std::string>           workQueue_;
+    bool                              stopWorker_{false};
     std::shared_ptr<application::App> app_{std::make_shared<application::App>()};
     std::unordered_map<std::string, std::function<nlohmann::json(const nlohmann::json &)>> handler_{};
     boost::object_pool<uranus::jsonrpc::Request>                                           request_{};
@@ -631,5 +934,16 @@ private:
     int serverRequestId_{0};  // 服务端主动发起请求的 ID 计数器
     std::unordered_map<int, std::function<void(const nlohmann::json &)>> pendingServerRequests_{};
     bool                                                                 clientTextDocumentContentSupport_{false};
+    bool                                                                 clientWatchesDynamicRegistration_{false};
+    bool                                                                 clientConfigurationSupport_{false};
+    bool                                                                 fileWatcherRegistered_{false};
+    bool                                                                 clientDiagnosticRefresh_{false};
+    bool                                                                 clientSemanticTokensRefresh_{false};
+    bool                                                                 clientInlayHintRefresh_{false};
+    bool                                                                 clientCodeLensRefresh_{false};
+    bool                                                                 clientInlineValueRefresh_{false};
+    bool                                                                 clientWorkDoneProgressCreate_{false};
+    int                                                                  progressTokenCounter_{0};
+    std::string                                                          traceLevel_{"off"};
 };
 }  // namespace interface

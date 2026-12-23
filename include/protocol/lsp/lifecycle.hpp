@@ -71,6 +71,8 @@ struct DiagnosticOptions : public WorkDoneProgressOptions {
             json["identifier"] = identifier;
         json["interFileDependencies"] = interFileDependencies;
         json["workspaceDiagnostics"]  = workspaceDiagnostics;
+        if (workDoneProgress)
+            json["workDoneProgress"] = true;
         return json;
     }
 
@@ -262,7 +264,7 @@ struct ServerCapabilities : public Protocol {
             }
         }
         if (workspaceSymbolProvider)
-            json["workspaceSymbolProvider"] = true;
+            json["workspaceSymbolProvider"] = nlohmann::json{{"resolveProvider", true}};
 
         if (inlineCompletionProvider)
             json["inlineCompletionProvider"] = true;
@@ -380,9 +382,44 @@ struct ClientCapabilities : public Protocol {
                 }
             }
         }
+        // window.workDoneProgress
+        if (json.contains("window") && json["window"].is_object()) {
+            const auto &win = json["window"];
+            if (win.contains("workDoneProgress") && win["workDoneProgress"].is_boolean())
+                windowWorkDoneProgress = win["workDoneProgress"].template get<bool>();
+        }
+        // workspace.didChangeWatchedFiles.dynamicRegistration
+        if (json.contains("workspace") && json["workspace"].is_object()) {
+            const auto &ws = json["workspace"];
+            if (ws.contains("didChangeWatchedFiles") && ws["didChangeWatchedFiles"].is_object()) {
+                const auto &w = ws["didChangeWatchedFiles"];
+                if (w.contains("dynamicRegistration") && w["dynamicRegistration"].is_boolean())
+                    didChangeWatchedFilesDynamicRegistration = w["dynamicRegistration"].template get<bool>();
+            }
+            if (ws.contains("configuration") && ws["configuration"].is_boolean())
+                workspaceConfiguration = ws["configuration"].template get<bool>();
+            const auto wsFlag = [&](const char *key, bool &out) {
+                if (ws.contains(key) && ws[key].is_object() && ws[key].contains("refreshSupport")
+                    && ws[key]["refreshSupport"].is_boolean())
+                    out = ws[key]["refreshSupport"].template get<bool>();
+            };
+            wsFlag("diagnostics", diagnosticsRefreshSupport);
+            wsFlag("semanticTokens", semanticTokensRefreshSupport);
+            wsFlag("inlayHint", inlayHintRefreshSupport);
+            wsFlag("codeLens", codeLensRefreshSupport);
+            wsFlag("inlineValue", inlineValueRefreshSupport);
+        }
     }
 
     std::vector<std::string> positionEncodings;
+    bool                     didChangeWatchedFilesDynamicRegistration{false};
+    bool                     workspaceConfiguration{false};
+    bool                     windowWorkDoneProgress{false};
+    bool                     diagnosticsRefreshSupport{false};
+    bool                     semanticTokensRefreshSupport{false};
+    bool                     inlayHintRefreshSupport{false};
+    bool                     codeLensRefreshSupport{false};
+    bool                     inlineValueRefreshSupport{false};
 };
 
 struct WorkspaceFolder : public Protocol {

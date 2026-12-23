@@ -1,6 +1,7 @@
 #include "application/app.hpp"
 #include "domain/service/dot_attribute_catalog.hpp"
 #include "domain/service/lifecycle.hpp"
+#include "infra/common/cancel.hpp"
 #include "infra/common/text_encoding.hpp"
 #include "infra/formatter/dot_formatter.hpp"
 #include "infra/parser/tree_sitter_adapter.hpp"
@@ -746,4 +747,133 @@ TEST_CASE("type hierarchy: subgraph nesting yields supertypes/subtypes", "[typeH
     REQUIRE(supers.is_array());
     REQUIRE_FALSE(supers.empty());
     REQUIRE(supers[0]["name"].template get<std::string>() == "cluster_outer");
+}
+
+TEST_CASE("completion item resolve: enriches documentation", "[completion][resolve]") {
+    application::App app;
+    auto             resolved = app.Resolve(nlohmann::json{{"label", "shape"}});
+    REQUIRE(resolved.contains("documentation"));
+    REQUIRE_FALSE(resolved["documentation"].template get<std::string>().empty());
+}
+
+TEST_CASE("workspace file operations: rename and delete update open documents", "[workspace][files]") {
+    application::App app;
+    app.DidOpen(nlohmann::json{
+        {"textDocument",
+         {{"uri", "file:///tmp/dot-ls-old.dot"}, {"languageId", "dot"}, {"version", 1}, {"text", "digraph G {}"}}}});
+    app.DidRenameFiles(nlohmann::json{{"files",
+                                       nlohmann::json::array({{{"oldUri", "file:///tmp/dot-ls-old.dot"},
+                                                               {"newUri", "file:///tmp/dot-ls-new.dot"}}})}});
+    auto contentNew = app.TextDocumentContent(nlohmann::json{{"uri", "file:///tmp/dot-ls-new.dot"}});
+    REQUIRE_FALSE(contentNew.is_null());
+    REQUIRE(contentNew["text"].template get<std::string>() == "digraph G {}");
+
+    app.DidDeleteFiles(nlohmann::json{{"files", nlohmann::json::array({{{"uri", "file:///tmp/dot-ls-new.dot"}}})}});
+    auto contentDeleted = app.TextDocumentContent(nlohmann::json{{"uri", "file:///tmp/dot-ls-new.dot"}});
+    REQUIRE(contentDeleted.is_null());
+}
+
+TEST_CASE("lifecycle: diagnosticProvider advertises workDoneProgress", "[lsp][capability][3.17]") {
+    domain::service::Lifecycle lifecycle;
+    lsp::InitializeParams      params;
+    auto                       result   = lifecycle.Initialize(params);
+    auto                       capsJson = result.capabilities.Encode();
+    REQUIRE(capsJson["diagnosticProvider"]["workDoneProgress"].template get<bool>());
+}
+
+TEST_CASE("willSaveWaitUntil: returns formatting edits for open document", "[willSave][3.16]") {
+    application::App app;
+    app.DidOpen(nlohmann::json{
+        {"textDocument",
+         {{"uri", "file:///tmp/ws.dot"}, {"languageId", "dot"}, {"version", 1}, {"text", "digraph G { A -> B }"}}}});
+    auto edits
+        = app.WillSaveWaitUntil(nlohmann::json{{"textDocument", {{"uri", "file:///tmp/ws.dot"}}}, {"reason", 1}});
+    REQUIRE(edits.is_array());
+    REQUIRE_FALSE(edits.empty());
+    REQUIRE(edits[0]["newText"].template get<std::string>().find("digraph") != std::string::npos);
+}
+
+TEST_CASE("willRenameFiles: updates image links referencing renamed file", "[workspace][renameFiles]") {
+    application::App app;
+    app.DidOpen(nlohmann::json{{"textDocument",
+                                {{"uri", "file:///tmp/a.dot"},
+                                 {"languageId", "dot"},
+                                 {"version", 1},
+                                 {"text", "digraph G {\n  A [image=\"old.png\"]\n}\n"}}}});
+    auto edit = app.WillRenameFiles(nlohmann::json{
+        {"files", nlohmann::json::array({{{"oldUri", "file:///tmp/old.png"}, {"newUri", "file:///tmp/new.png"}}})}});
+    REQUIRE_FALSE(edit.is_null());
+    REQUIRE(edit.contains("changes"));
+    REQUIRE(edit["changes"].contains("file:///tmp/a.dot"));
+    REQUIRE(edit["changes"]["file:///tmp/a.dot"][0]["newText"].template get<std::string>() == "\"new.png\"");
+}
+
+TEST_CASE("client capabilities: decode dynamic registration flag", "[lsp][capability]") {
+    lsp::ClientCapabilities caps;
+    caps.Decode(nlohmann::json{{"workspace", {{"didChangeWatchedFiles", {{"dynamicRegistration", true}}}}}});
+    REQUIRE(caps.didChangeWatchedFilesDynamicRegistration);
+}
+
+TEST_CASE("client capabilities: decode workspace configuration flag", "[lsp][capability]") {
+    lsp::ClientCapabilities caps;
+    caps.Decode(nlohmann::json{{"workspace", {{"configuration", true}}}});
+    REQUIRE(caps.workspaceConfiguration);
+}
+
+TEST_CASE("lifecycle: advertise workspaceSymbolProvider resolveProvider", "[lsp][capability]") {
+    domain::service::Lifecycle lifecycle;
+    lsp::InitializeParams      params;
+    auto                       result   = lifecycle.Initialize(params);
+    auto                       capsJson = result.capabilities.Encode();
+    REQUIRE(capsJson["workspaceSymbolProvider"]["resolveProvider"].template get<bool>());
+}
+
+TEST_CASE("settings: apply formatting options used by willSaveWaitUntil", "[settings][willSave]") {
+    application::App app;
+    app.ApplySettings(nlohmann::json{{"formatting", {{"tabSize", 2}, {"insertSpaces", false}}}});
+    app.DidOpen(nlohmann::json{
+        {"textDocument",
+         {{"uri", "file:///tmp/set.dot"}, {"languageId", "dot"}, {"version", 1}, {"text", "digraph G { A -> B }"}}}});
+    auto edits
+        = app.WillSaveWaitUntil(nlohmann::json{{"textDocument", {{"uri", "file:///tmp/set.dot"}}}, {"reason", 1}});
+    REQUIRE(edits.is_array());
+    REQUIRE_FALSE(edits.empty());
+    REQUIRE(edits[0]["newText"].template get<std::string>().find('\t') != std::string::npos);
+}
+
+TEST_CASE("client capabilities: decode workspace refresh support", "[lsp][capability]") {
+    lsp::ClientCapabilities caps;
+    caps.Decode(nlohmann::json{{"workspace",
+                                {{"diagnostics", {{"refreshSupport", true}}},
+                                 {"semanticTokens", {{"refreshSupport", true}}},
+                                 {"inlayHint", {{"refreshSupport", true}}},
+                                 {"codeLens", {{"refreshSupport", true}}},
+                                 {"inlineValue", {{"refreshSupport", true}}}}}});
+    REQUIRE(caps.diagnosticsRefreshSupport);
+    REQUIRE(caps.semanticTokensRefreshSupport);
+    REQUIRE(caps.inlayHintRefreshSupport);
+    REQUIRE(caps.codeLensRefreshSupport);
+    REQUIRE(caps.inlineValueRefreshSupport);
+}
+
+TEST_CASE("client capabilities: decode window workDoneProgress flag", "[lsp][capability]") {
+    lsp::ClientCapabilities caps;
+    caps.Decode(nlohmann::json{{"window", {{"workDoneProgress", true}}}});
+    REQUIRE(caps.windowWorkDoneProgress);
+}
+
+TEST_CASE("cancel registry: marks current and pending requests", "[cancel]") {
+    infra::common::BeginRequest("i:1");
+    REQUIRE_FALSE(infra::common::IsCanceled());
+    infra::common::CancelRequest("i:1");
+    REQUIRE(infra::common::IsCanceled());
+    infra::common::EndRequest();
+    REQUIRE_FALSE(infra::common::IsCanceled());
+
+    // 取消先于请求开始到达
+    infra::common::CancelRequest("s:2");
+    infra::common::BeginRequest("s:2");
+    REQUIRE(infra::common::IsCanceled());
+    infra::common::EndRequest();
+    REQUIRE_FALSE(infra::common::IsCanceled());
 }

@@ -1,7 +1,9 @@
 #pragma once
 
 #include "domain/service/dot_attribute_catalog.hpp"
+#include "infra/common/cancel.hpp"
 #include "infra/common/text_encoding.hpp"
+#include "infra/common/uri.hpp"
 #include "infra/config/flag.hpp"
 #include "infra/formatter/dot_formatter.hpp"
 #include "infra/parser/tree_sitter_adapter.hpp"
@@ -9,6 +11,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <filesystem>
 #include <nlohmann/json.hpp>
 #include <set>
 #include <string>
@@ -108,6 +111,47 @@ public:
                 break;
         }
         return items;
+    }
+
+    // ── LSP 3.16: workspace/willRenameFiles —— 更新 image 属性中的文件引用 ──
+    auto RenameFileLinks(const std::string &docUri,
+                         const std::string &oldUri,
+                         const std::string &newUri,
+                         const std::string &text) -> std::vector<lsp::TextEdit> {
+        const auto oldPath = infra::common::FileUriToPath(oldUri);
+        const auto newPath = infra::common::FileUriToPath(newUri);
+        const auto docPath = infra::common::FileUriToPath(docUri);
+        if (!oldPath || !newPath)
+            return {};
+        const auto oldNorm = oldPath->lexically_normal();
+        const auto newNorm = newPath->lexically_normal();
+        const auto docDir  = docPath ? docPath->parent_path().lexically_normal() : std::filesystem::path{};
+
+        auto                       tree = parseCached(text);
+        std::vector<lsp::TextEdit> edits;
+        for (const auto &e : ts_.GetAttributeLinks(tree, text)) {
+            if (e.attrName == "URL" || e.attrName == "url")
+                continue;
+            if (e.value.find("://") != std::string::npos)
+                continue;
+            const std::filesystem::path valuePath(e.value);
+            const std::filesystem::path resolved = valuePath.is_absolute() ? valuePath : (docDir / valuePath);
+            if (resolved.lexically_normal() != oldNorm)
+                continue;
+
+            std::string newValue
+                = valuePath.is_absolute() ? newNorm.string() : newNorm.lexically_relative(docDir).string();
+            const auto lineText = infra::common::LineTextAt(text, e.startLine);
+            const bool quoted   = e.startChar < lineText.size() && lineText[e.startChar] == '"';
+            if (quoted)
+                newValue = "\"" + newValue + "\"";
+
+            lsp::TextEdit te;
+            te.range   = toLspRange(text, e.startLine, e.startChar, e.endLine, e.endChar);
+            te.newText = std::move(newValue);
+            edits.push_back(std::move(te));
+        }
+        return edits;
     }
 
     // ── LSP 3.17: Inline Value（展示图统计）───────────────────────────
@@ -1002,6 +1046,8 @@ private:
         std::vector<RawTok> tokens;
         uint32_t            prevLine = 0, prevChar = 0;
         for (std::size_t i = 0; i + 4 < data.size(); i += 5) {
+            if (infra::common::IsCanceled())
+                break;
             uint32_t dl = data[i], dc = data[i + 1], len = data[i + 2];
             uint32_t tp = data[i + 3], md = data[i + 4];
             uint32_t ln = prevLine + dl;
@@ -1018,6 +1064,8 @@ private:
         encoded.reserve(tokens.size() * 5);
         uint32_t prevLine = 0, prevChar = 0;
         for (const auto &tok : tokens) {
+            if (infra::common::IsCanceled())
+                break;
             auto     line   = infra::common::LineTextAt(text, tok.line);
             uint32_t u16Col = infra::common::ByteToPosition(line, tok.col, infra::common::NegotiatedPositionEncoding());
             uint32_t u16EndCol

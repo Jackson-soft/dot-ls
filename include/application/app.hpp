@@ -278,7 +278,17 @@ public:
     }
 
     auto Resolve(const nlohmann::json &params) -> nlohmann::json {
-        return params;  // pass-through: resolve detail on demand
+        nlohmann::json result = params;
+        if (params.contains("label") && params["label"].is_string()) {
+            const auto  label = params["label"].template get<std::string>();
+            const auto &docs  = domain::service::catalog::HoverDocs();
+            if (const auto it = docs.find(label); it != docs.end()) {
+                if (!result.contains("documentation") || result["documentation"].is_null()
+                    || result["documentation"].empty())
+                    result["documentation"] = it->second;
+            }
+        }
+        return result;
     }
 
     // ── textDocument/inlayHint ────────────────────────────────────────────────
@@ -740,10 +750,87 @@ public:
         return nlohmann::json{{"items", items}};
     }
 
+    // ── LSP 3.16: workspace/didRenameFiles ──────────────────────────────
+    auto DidRenameFiles(const nlohmann::json &params) -> nlohmann::json {
+        lsp::RenameFilesParams input;
+        input.Decode(params);
+        for (const auto &f : input.files)
+            document_->RenameUri(f.oldUri, f.newUri);
+        return nlohmann::json::object();
+    }
+
+    // ── LSP 3.16: workspace/didDeleteFiles ──────────────────────────────
+    auto DidDeleteFiles(const nlohmann::json &params) -> nlohmann::json {
+        lsp::DeleteFilesParams input;
+        input.Decode(params);
+        for (const auto &f : input.files)
+            document_->Erase(f.uri);
+        return nlohmann::json::object();
+    }
+
+    // ── LSP 3.16: textDocument/willSaveWaitUntil（保存前格式化）────────────────
+    auto WillSaveWaitUntil(const nlohmann::json &params) -> nlohmann::json {
+        lsp::WillSaveTextDocumentParams input;
+        input.Decode(params);
+        const auto *doc = document_->Get(input.textDocument.uri);
+        if (!doc)
+            return nlohmann::json::array();
+        auto           edits = language_->Formatting(doc->text, defaultFormatting_);
+        nlohmann::json arr   = nlohmann::json::array();
+        for (auto &e : edits)
+            arr.push_back(e.Encode());
+        return arr;
+    }
+
+    // ── LSP 3.16: workspace/willRenameFiles ──────────────────────────────
+    auto WillRenameFiles(const nlohmann::json &params) -> nlohmann::json {
+        lsp::RenameFilesParams input;
+        input.Decode(params);
+        lsp::WorkspaceEdit edit;
+        for (const auto &f : input.files) {
+            for (const auto &[uri, entry] : document_->GetAllEntries()) {
+                auto edits = language_->RenameFileLinks(uri, f.oldUri, f.newUri, entry.text);
+                if (!edits.empty()) {
+                    auto &dst = edit.changes[uri];
+                    dst.insert(dst.end(), std::make_move_iterator(edits.begin()), std::make_move_iterator(edits.end()));
+                }
+            }
+        }
+        if (edit.changes.empty())
+            return nullptr;
+        return edit.Encode();
+    }
+
+    // ── LSP 3.16: workspace/configuration / didChangeConfiguration ────────────
+    auto ApplySettings(const nlohmann::json &settings) -> nlohmann::json {
+        if (!settings.is_object())
+            return nlohmann::json{};
+        const nlohmann::json *fmt = &settings;
+        if (settings.contains("formatting") && settings["formatting"].is_object())
+            fmt = &settings["formatting"];
+        if (fmt->contains("tabSize") && (*fmt)["tabSize"].is_number_integer())
+            defaultFormatting_.tabSize = (*fmt)["tabSize"].template get<uint32_t>();
+        if (fmt->contains("insertSpaces") && (*fmt)["insertSpaces"].is_boolean())
+            defaultFormatting_.insertSpaces = (*fmt)["insertSpaces"].template get<bool>();
+        return nlohmann::json{};
+    }
+
+    auto DidChangeConfiguration(const nlohmann::json &params) -> nlohmann::json {
+        if (params.contains("settings") && params["settings"].is_object()) {
+            const auto &settings = params["settings"];
+            if (settings.contains("dot-ls") && settings["dot-ls"].is_object())
+                ApplySettings(settings["dot-ls"]);
+            else
+                ApplySettings(settings);
+        }
+        return nlohmann::json{};
+    }
+
 private:
     std::unique_ptr<domain::service::Lifecycle> lifecycle_{std::make_unique<domain::service::Lifecycle>()};
     std::unique_ptr<domain::service::Language>  language_{std::make_unique<domain::service::Language>()};
     std::unique_ptr<domain::entity::Document>   document_{std::make_unique<domain::entity::Document>()};
+    infra::formatter::FormattingOptions         defaultFormatting_;
 
     struct SemanticCacheEntry {
         std::string           resultId;

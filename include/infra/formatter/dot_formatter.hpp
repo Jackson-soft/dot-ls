@@ -2,6 +2,8 @@
 
 // DOT 语言格式化器（基于 tree-sitter AST，对损坏文件不格式化）
 
+#include "infra/common/cancel.hpp"
+
 #include <cstring>
 #include <memory>
 #include <string>
@@ -153,6 +155,8 @@ private:
         uint32_t    count      = ts_node_child_count(node);
 
         for (uint32_t i = 0; i < count; ++i) {
+            if (infra::common::IsCanceled())
+                return out;
             TSNode child = ts_node_child(node, i);
             if (!ts_node_is_named(child))
                 continue;  // 跳过 `{` 和 `}`
@@ -185,6 +189,8 @@ private:
                             bool                    &hasContent) {
         uint32_t count = ts_node_child_count(node);
         for (uint32_t i = 0; i < count; ++i) {
+            if (infra::common::IsCanceled())
+                return;
             TSNode child = ts_node_child(node, i);
             if (!ts_node_is_named(child))
                 continue;  // 跳过 `;`

@@ -2,6 +2,7 @@
 
 // tree-sitter DOT 语法解析适配器（内联实现）
 
+#include "infra/common/cancel.hpp"
 #include "protocol/lsp/basic.hpp"
 
 #include <algorithm>
@@ -679,6 +680,8 @@ private:
     }
 
     static void walk(TSNode node, const std::function<void(TSNode)> &fn) {
+        if (infra::common::IsCanceled())
+            return;
         fn(node);
         for (uint32_t i = 0, n = ts_node_child_count(node); i < n; ++i)
             walk(ts_node_child(node, i), fn);
@@ -693,6 +696,8 @@ private:
 
         uint32_t count = ts_node_child_count(stmtList);
         for (uint32_t i = 0; i < count; ++i) {
+            if (infra::common::IsCanceled())
+                return;
             TSNode child = ts_node_child(stmtList, i);
             if (!ts_node_is_named(child))
                 continue;

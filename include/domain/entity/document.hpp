@@ -83,6 +83,23 @@ public:
         return {};
     }
 
+    // 重命名 URI：将旧 URI 下的文档快照迁移到新 URI
+    auto RenameUri(const std::string &oldUri, const std::string &newUri) -> lsp::Protocol {
+        if (const auto it = store_.find(oldUri); it != store_.end()) {
+            auto entry = std::move(it->second);
+            entry.uri  = newUri;
+            store_.erase(it);
+            store_[newUri] = std::move(entry);
+        }
+        return {};
+    }
+
+    // 删除 URI：移除已关闭/已删除文档的快照
+    auto Erase(const std::string &uri) -> lsp::Protocol {
+        store_.erase(uri);
+        return {};
+    }
+
     auto Rename(const lsp::RenameParams & /*params*/) -> lsp::Protocol {
         return {};
     }

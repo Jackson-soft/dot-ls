@@ -149,6 +149,7 @@ public:
         result.capabilities.diagnosticProvider.identifier            = "dot-ls";
         result.capabilities.diagnosticProvider.interFileDependencies = false;
         result.capabilities.diagnosticProvider.workspaceDiagnostics  = true;
+        result.capabilities.diagnosticProvider.workDoneProgress      = true;
 
         // Workspace folders / file operations
         result.capabilities.workspace.workspaceFolders.supported           = true;

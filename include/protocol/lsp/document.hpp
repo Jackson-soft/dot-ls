@@ -101,6 +101,13 @@ struct DidSaveTextDocumentParams : public Protocol {
 enum class TextDocumentSaveReason { Manual = 1, AfterDelay = 2, FocusOut = 3 };
 
 struct WillSaveTextDocumentParams : public Protocol {
+    void Decode(const nlohmann::json &input) override {
+        if (input.contains("textDocument"))
+            textDocument.Decode(input["textDocument"]);
+        if (input.contains("reason") && input["reason"].is_number_integer())
+            reason = static_cast<TextDocumentSaveReason>(input["reason"].template get<int>());
+    }
+
     TextDocumentIdentifier textDocument;
     TextDocumentSaveReason reason;
 };
