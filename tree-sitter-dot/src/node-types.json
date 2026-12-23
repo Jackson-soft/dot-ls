@@ -223,6 +223,7 @@
   {
     "type": "preproc",
     "named": true,
+    "extra": true,
     "fields": {}
   },
   {
@@ -356,7 +357,8 @@
   },
   {
     "type": "comment",
-    "named": true
+    "named": true,
+    "extra": true
   },
   {
     "type": "digraph",
