@@ -121,6 +121,19 @@ public:
         sendNotification("window/logMessage", nlohmann::json{{"type", type}, {"message", msg}});
     }
 
+    // ── 可选 server → client 请求 / 通知辅助方法 ──────────────────────────────
+    void ShowDocument(const nlohmann::json &params, std::function<void(const nlohmann::json &)> onResponse = {}) {
+        sendServerRequest("window/showDocument", params, std::move(onResponse));
+    }
+
+    void ShowMessageRequest(const nlohmann::json &params, std::function<void(const nlohmann::json &)> onResponse = {}) {
+        sendServerRequest("window/showMessageRequest", params, std::move(onResponse));
+    }
+
+    void TelemetryEvent(const nlohmann::json &data) {
+        sendNotification("telemetry/event", data);
+    }
+
     void Close() {
         if (stdin_.is_open())
             stdin_.close();
@@ -229,6 +242,8 @@ private:
             sendServerRequest("workspace/codeLens/refresh", nlohmann::json::object());
         if (clientInlineValueRefresh_)
             sendServerRequest("workspace/inlineValue/refresh", nlohmann::json::object());
+        if (clientFoldingRangeRefresh_)
+            sendServerRequest("workspace/foldingRange/refresh", nlohmann::json::object());
     }
 
     // ── 辅助：请求客户端工作区配置（LSP 3.16 workspace/configuration）─────────
@@ -241,6 +256,14 @@ private:
             if (!msg.contains("result") || !msg["result"].is_array() || msg["result"].empty())
                 return;
             app_->ApplySettings(msg["result"][0]);
+        });
+    }
+
+    // ── 辅助：向客户端请求当前工作区文件夹（LSP 3.16 workspace/workspaceFolders）──
+    void RequestWorkspaceFolders() {
+        sendServerRequest("workspace/workspaceFolders", nlohmann::json::object(), [this](const nlohmann::json &msg) {
+            if (msg.contains("result") && msg["result"].is_array())
+                app_->SetWorkspaceFolders(msg["result"]);
         });
     }
 
@@ -507,23 +530,35 @@ private:
         handler_.emplace("workspace/diagnostic", [app = app_](const nlohmann::json &params) {
             return app->WorkspaceDiagnostic(params);
         });
+        handler_.emplace("textDocument/willSave", [app = app_](const nlohmann::json &params) {
+            return app->WillSave(params);
+        });
         handler_.emplace("textDocument/willSaveWaitUntil", [app = app_](const nlohmann::json &params) {
             return app->WillSaveWaitUntil(params);
         });
-        handler_.emplace("workspace/willCreateFiles", [](const nlohmann::json &) {
-            return nlohmann::json(nullptr);
+        handler_.emplace("workspace/willCreateFiles", [app = app_](const nlohmann::json &params) {
+            return app->WillCreateFiles(params);
         });
         handler_.emplace("workspace/willRenameFiles", [app = app_](const nlohmann::json &params) {
             return app->WillRenameFiles(params);
         });
-        handler_.emplace("workspace/willDeleteFiles", [](const nlohmann::json &) {
-            return nlohmann::json(nullptr);
+        handler_.emplace("workspace/willDeleteFiles", [app = app_](const nlohmann::json &params) {
+            return app->WillDeleteFiles(params);
         });
         handler_.emplace("workspace/didRenameFiles", [app = app_](const nlohmann::json &params) {
             return app->DidRenameFiles(params);
         });
         handler_.emplace("workspace/didDeleteFiles", [app = app_](const nlohmann::json &params) {
             return app->DidDeleteFiles(params);
+        });
+        handler_.emplace("workspace/didCreateFiles", [app = app_](const nlohmann::json &params) {
+            return app->DidCreateFiles(params);
+        });
+        handler_.emplace("workspace/didChangeWatchedFiles", [app = app_](const nlohmann::json &params) {
+            return app->DidChangeWatchedFiles(params);
+        });
+        handler_.emplace("workspace/didChangeWorkspaceFolders", [app = app_](const nlohmann::json &params) {
+            return app->DidChangeWorkspaceFolders(params);
         });
         handler_.emplace("$/setTrace", [this](const nlohmann::json &params) {
             if (params.contains("value") && params["value"].is_string())
@@ -534,12 +569,7 @@ private:
             return app->DidChangeConfiguration(params);
         });
         // ── 协议合规：收到但无需处理的通知 ──────────────────────────────────
-        for (const auto *noop : {"$/cancelRequest",
-                                 "$/logTrace",
-                                 "workspace/didChangeWatchedFiles",
-                                 "textDocument/willSave",
-                                 "workspace/didChangeWorkspaceFolders",
-                                 "workspace/didCreateFiles"}) {
+        for (const auto *noop : {"$/cancelRequest", "$/logTrace", "$/progress", "window/workDoneProgress/cancel"}) {
             handler_.emplace(noop, [](const nlohmann::json &) {
                 return nlohmann::json{};
             });
@@ -750,10 +780,18 @@ private:
 
         // ── 生命周期守卫 ──────────────────────────────────────────────────────────
 
-        // 服务端未初始化时只允许 initialize
-        if (state_ == State::Uninitialized && method != "initialize") {
+        // 服务端未初始化时只允许 initialize / exit
+        if (state_ == State::Uninitialized && method != "initialize" && method != "exit") {
             if (!isNotification) {
                 sendError(id, -32002, "Server not initialized");
+            }
+            return;
+        }
+
+        // Running 状态下不允许再次 initialize
+        if (state_ == State::Running && method == "initialize") {
+            if (!isNotification) {
+                sendError(id, -32600, "Invalid request: server already initialized");
             }
             return;
         }
@@ -799,10 +837,14 @@ private:
                         RegisterFileWatchers();
                     if (clientConfigurationSupport_)
                         RequestWorkspaceConfiguration();
+                    if (clientWorkspaceFoldersSupport_)
+                        RequestWorkspaceFolders();
                 }
                 if (method == "workspace/didChangeConfiguration")
                     RequestRefreshes();
-                if (method == "workspace/didChangeWatchedFiles")
+                if (method == "workspace/didChangeWatchedFiles" || method == "workspace/didChangeWorkspaceFolders"
+                    || method == "workspace/didCreateFiles" || method == "workspace/didDeleteFiles"
+                    || method == "workspace/didRenameFiles")
                     RequestDiagnosticRefresh();
 
                 // initialize 成功后推进状态，并记录客户端是否支持 textDocumentContent
@@ -829,8 +871,14 @@ private:
                             clientConfigurationSupport_ = caps["workspace"]["configuration"].template get<bool>();
                         }
                         if (caps.contains("workspace") && caps["workspace"].is_object()) {
-                            const auto &ws   = caps["workspace"];
-                            const auto  flag = [&](const char *key) -> bool {
+                            const auto &ws = caps["workspace"];
+                            if (ws.contains("workspaceFolders") && ws["workspaceFolders"].is_boolean()) {
+                                clientWorkspaceFoldersSupport_ = ws["workspaceFolders"].template get<bool>();
+                            }
+                            if (ws.contains("applyEdit") && ws["applyEdit"].is_boolean()) {
+                                clientApplyEditSupport_ = ws["applyEdit"].template get<bool>();
+                            }
+                            const auto flag = [&](const char *key) -> bool {
                                 return ws.contains(key) && ws[key].is_object() && ws[key].contains("refreshSupport")
                                     && ws[key]["refreshSupport"].is_boolean()
                                     && ws[key]["refreshSupport"].template get<bool>();
@@ -840,19 +888,27 @@ private:
                             clientInlayHintRefresh_      = flag("inlayHint");
                             clientCodeLensRefresh_       = flag("codeLens");
                             clientInlineValueRefresh_    = flag("inlineValue");
+                            clientFoldingRangeRefresh_   = flag("foldingRange");
                         }
                         if (caps.contains("window") && caps["window"].is_object()
                             && caps["window"].contains("workDoneProgress")
                             && caps["window"]["workDoneProgress"].is_boolean()) {
                             clientWorkDoneProgressCreate_ = caps["window"]["workDoneProgress"].template get<bool>();
                         }
+                        if (caps.contains("textDocument") && caps["textDocument"].is_object()) {
+                            const auto &td = caps["textDocument"];
+                            if (td.contains("diagnostic") && td["diagnostic"].is_object())
+                                clientPullDiagnosticsSupport_ = true;
+                        }
                     }
                     state_ = State::Running;
                 }
 
                 // workspace/executeCommand: 若返回编辑操作则发送 workspace/applyEdit 请求
+                // （仅在客户端声明支持 workspace.applyEdit 时发送）
                 if (method == "workspace/executeCommand" && !result.is_null() && result.contains("edit")) {
-                    sendServerRequest("workspace/applyEdit", result);
+                    if (clientApplyEditSupport_)
+                        sendServerRequest("workspace/applyEdit", result);
                     result = nullptr;  // LSP 规范：executeCommand 本身返回 null
                 }
 
@@ -873,9 +929,10 @@ private:
                 sendError(id, -32601, "Method not found: " + method);
             }
 
-            // 文档变更后推送诊断（在 request 销毁前调用，method / Params() 此时仍有效）
-            if (method == "textDocument/didOpen" || method == "textDocument/didChange"
-                || method == "textDocument/didSave") {
+            // 文档变更后推送诊断；若客户端支持 pull diagnostics，则不再重复推送。
+            if (!clientPullDiagnosticsSupport_
+                && (method == "textDocument/didOpen" || method == "textDocument/didChange"
+                    || method == "textDocument/didSave")) {
                 const auto diagParams = app_->Diagnose(request->Params());
                 if (!diagParams.is_null()) {
                     sendNotification("textDocument/publishDiagnostics", diagParams);
@@ -891,8 +948,8 @@ private:
                 }
             }
 
-            // 文档关闭后清除该文档的诊断信息
-            if (method == "textDocument/didClose") {
+            // 文档关闭后清除该文档的诊断信息（pull diagnostics 客户端自行拉取，无需推送）
+            if (!clientPullDiagnosticsSupport_ && method == "textDocument/didClose") {
                 const auto &p = request->Params();
                 if (p.contains("textDocument") && p["textDocument"].contains("uri")) {
                     sendNotification(
@@ -936,12 +993,16 @@ private:
     bool                                                                 clientTextDocumentContentSupport_{false};
     bool                                                                 clientWatchesDynamicRegistration_{false};
     bool                                                                 clientConfigurationSupport_{false};
+    bool                                                                 clientWorkspaceFoldersSupport_{false};
+    bool                                                                 clientPullDiagnosticsSupport_{false};
+    bool                                                                 clientApplyEditSupport_{false};
     bool                                                                 fileWatcherRegistered_{false};
     bool                                                                 clientDiagnosticRefresh_{false};
     bool                                                                 clientSemanticTokensRefresh_{false};
     bool                                                                 clientInlayHintRefresh_{false};
     bool                                                                 clientCodeLensRefresh_{false};
     bool                                                                 clientInlineValueRefresh_{false};
+    bool                                                                 clientFoldingRangeRefresh_{false};
     bool                                                                 clientWorkDoneProgressCreate_{false};
     int                                                                  progressTokenCounter_{0};
     std::string                                                          traceLevel_{"off"};

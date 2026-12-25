@@ -11,12 +11,19 @@
 #include "protocol/lsp/language.hpp"
 #include "protocol/lsp/workspace.hpp"
 
+#include <algorithm>
 #include <cstddef>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <nlohmann/json.hpp>
+#include <optional>
+#include <string>
+#include <string_view>
 #include <unordered_map>
+#include <vector>
 
 namespace application {
 class App : public std::enable_shared_from_this<application::App> {
@@ -27,6 +34,25 @@ public:
     auto Initialize(const nlohmann::json &params) -> nlohmann::json {
         auto input = lsp::InitializeParams();
         input.Decode(params);
+        clientHierarchicalSymbols_      = input.capabilities.hierarchicalDocumentSymbolSupport;
+        clientCompletionSnippetSupport_ = input.capabilities.completionSnippetSupport;
+        clientCodeActionLiteralSupport_ = input.capabilities.codeActionLiteralSupport;
+        clientHoverMarkupKind_          = "markdown";
+        for (const auto &fmt : input.capabilities.hoverContentFormats) {
+            if (fmt == "markdown" || fmt == "plaintext") {
+                clientHoverMarkupKind_ = fmt;
+                break;
+            }
+        }
+        workspaceFolders_.clear();
+        for (const auto &folder : input.workspaceFolders)
+            workspaceFolders_.push_back(folder);
+        if (workspaceFolders_.empty() && !input.rootUri.empty()) {
+            lsp::WorkspaceFolder folder;
+            folder.uri = input.rootUri;
+            workspaceFolders_.push_back(std::move(folder));
+        }
+        RefreshWorkspaceIndex();
         return lifecycle_->Initialize(input).Encode();
     }
 
@@ -37,25 +63,43 @@ public:
     auto DidOpen(const nlohmann::json &params) -> nlohmann::json {
         auto input = lsp::DidOpenTextDocumentParams();
         input.Decode(params);
-        return document_->DidOpen(input).Encode();
+        auto result = document_->DidOpen(input).Encode();
+        EraseDocumentCaches(input.textDocument.uri);
+        return result;
     }
 
     auto DidSave(const nlohmann::json &params) -> nlohmann::json {
         auto input = lsp::DidSaveTextDocumentParams();
         input.Decode(params);
-        return document_->DidSave(input).Encode();
+        auto result = document_->DidSave(input).Encode();
+        diagnosticCache_.erase(input.textDocument.uri);
+        if (IsInWorkspace(input.textDocument.uri)) {
+            if (const auto *doc = document_->Get(input.textDocument.uri))
+                workspaceFiles_[input.textDocument.uri] = doc->text;
+        }
+        return result;
     }
 
     auto DidChange(const nlohmann::json &params) -> nlohmann::json {
         auto input = lsp::DidChangeTextDocumentParams();
         input.Decode(params);
-        return document_->DidChange(input).Encode();
+        auto result = document_->DidChange(input).Encode();
+        // 文档内容变化后旧诊断结果失效，避免 pull diagnostics 凭 previousResultId
+        // 命中旧缓存而错误返回 unchanged。
+        diagnosticCache_.erase(input.textDocument.uri);
+        return result;
     }
 
     auto DidClose(const nlohmann::json &params) -> nlohmann::json {
         auto input = lsp::DidCloseTextDocumentParams();
         input.Decode(params);
-        return document_->DidClose(input).Encode();
+        auto result = document_->DidClose(input).Encode();
+        EraseDocumentCaches(input.textDocument.uri);
+        if (IsInWorkspace(input.textDocument.uri))
+            RefreshDiskFile(input.textDocument.uri);
+        else
+            workspaceFiles_.erase(input.textDocument.uri);
+        return result;
     }
 
     auto Rename(const nlohmann::json &params) -> nlohmann::json {
@@ -70,10 +114,10 @@ public:
         if (!name)
             return nullptr;
         lsp::WorkspaceEdit edit;
-        for (const auto &[uri, entry] : document_->GetAllEntries()) {
-            auto edits = language_->RenameByName(*name, input.newName, entry.text);
+        for (const auto &wd : CollectWorkspaceDocuments()) {
+            auto edits = language_->RenameByName(*name, input.newName, wd.text);
             if (!edits.empty())
-                edit.changes[uri] = std::move(edits);
+                edit.changes[wd.uri] = std::move(edits);
         }
         return edit.Encode();
     }
@@ -103,8 +147,13 @@ public:
             return nlohmann::json::array();
         auto           syms = language_->DocumentSymbols(doc->text);
         nlohmann::json arr  = nlohmann::json::array();
-        for (auto &sym : syms)
-            arr.push_back(sym.Encode());
+        if (clientHierarchicalSymbols_) {
+            for (auto &sym : syms)
+                arr.push_back(sym.Encode());
+        } else {
+            // 客户端不支持分层 DocumentSymbol 时退回扁平 SymbolInformation[]
+            flattenSymbols(syms, input.textDocument.uri, "", arr);
+        }
         return arr;
     }
 
@@ -145,7 +194,8 @@ public:
         return language_
             ->Hover(static_cast<uint32_t>(input.position.line),
                     static_cast<uint32_t>(input.position.character),
-                    doc->text)
+                    doc->text,
+                    clientHoverMarkupKind_)
             .Encode();
     }
 
@@ -207,8 +257,10 @@ public:
         if (!name)
             return nlohmann::json::array();
         nlohmann::json arr = nlohmann::json::array();
-        for (const auto &[uri, entry] : document_->GetAllEntries()) {
-            for (auto &loc : language_->ReferencesByName(*name, uri, entry.text))
+        for (const auto &wd : CollectWorkspaceDocuments()) {
+            // 声明视为请求所在文档内的首次出现；其他文档中的同名出现都算引用。
+            const bool includeDeclaration = input.context.includeDeclaration || wd.uri != input.textDocument.uri;
+            for (auto &loc : language_->ReferencesByName(*name, wd.uri, wd.text, includeDeclaration))
                 arr.push_back(loc.Encode());
         }
         return arr;
@@ -266,7 +318,7 @@ public:
         nlohmann::json arr   = nlohmann::json::array();
         for (auto &d : diags)
             arr.push_back(d.Encode());
-        return nlohmann::json{{"uri", uri}, {"diagnostics", arr}};
+        return nlohmann::json{{"uri", uri}, {"version", doc->version}, {"diagnostics", arr}};
     }
 
     auto Completion(const nlohmann::json &params) -> nlohmann::json {
@@ -274,7 +326,18 @@ public:
         input.Decode(params);
         const auto *doc = document_->Get(input.textDocument.uri);
         // 传入文档文本以支持上下文感知补全
-        return language_->Completion(input, doc ? doc->text : std::string{}).Encode();
+        auto completions = language_->Completion(input, doc ? doc->text : std::string{});
+        if (!clientCompletionSnippetSupport_) {
+            for (auto &item : completions.items) {
+                if (item.insertTextFormat == lsp::InsertTextFormat::Snippet) {
+                    item.insertText       = SnippetToPlainText(item.insertText);
+                    item.insertTextFormat = lsp::InsertTextFormat::PlainText;
+                    if (item.kind == lsp::CompletionItemKind::Snippet)
+                        item.kind = lsp::CompletionItemKind::Text;
+                }
+            }
+        }
+        return completions.Encode();
     }
 
     auto Resolve(const nlohmann::json &params) -> nlohmann::json {
@@ -340,7 +403,7 @@ public:
         const auto *doc = document_->Get(input.textDocument.uri);
         if (!doc)
             return nlohmann::json::array();
-        auto           links = language_->DocumentLinks(doc->text);
+        auto           links = language_->DocumentLinks(input.textDocument.uri, doc->text);
         nlohmann::json arr   = nlohmann::json::array();
         for (auto &l : links)
             arr.push_back(l.Encode());
@@ -359,10 +422,7 @@ public:
         const auto *doc = document_->Get(input.textDocument.uri);
         if (!doc)
             return nlohmann::json::array();
-        infra::formatter::FormattingOptions opts{
-            .tabSize      = input.options.tabSize,
-            .insertSpaces = input.options.insertSpaces,
-        };
+        auto           opts  = ToFormattingOptions(input.options);
         auto           edits = language_->OnTypeFormatting(doc->text,
                                                  static_cast<uint32_t>(input.position.line),
                                                  static_cast<uint32_t>(input.position.character),
@@ -379,13 +439,19 @@ public:
     auto ExecuteCommand(const nlohmann::json &params) -> nlohmann::json {
         lsp::ExecuteCommandParams input;
         input.Decode(params);
+        // 通用编辑应用命令：arguments[0] 为 WorkspaceEdit，交给 server 以 workspace/applyEdit 发送
+        if (input.command == "dot-ls.applyEdit") {
+            if (!input.arguments.empty() && input.arguments[0].is_object())
+                return nlohmann::json{{"edit", input.arguments[0]}};
+            return nullptr;
+        }
         std::string uri;
         if (!input.arguments.empty() && input.arguments[0].is_string())
             uri = input.arguments[0].template get<std::string>();
         const auto *doc = uri.empty() ? nullptr : document_->Get(uri);
         if (!doc)
             return nullptr;
-        return language_->ExecuteCommand(input.command, uri, doc->text);
+        return language_->ExecuteCommand(input.command, uri, doc->text, defaultFormatting_);
     }
 
     // ── textDocument/codeAction ──────────────────────────────────────
@@ -395,7 +461,26 @@ public:
         const auto *doc = document_->Get(input.textDocument.uri);
         if (!doc)
             return nlohmann::json::array();
-        return language_->CodeActions(input.textDocument.uri, doc->text, input.range);
+        auto actions = language_->CodeActions(input.textDocument.uri,
+                                              doc->text,
+                                              input.range,
+                                              input.context.only,
+                                              defaultFormatting_);
+        if (clientCodeActionLiteralSupport_ || !actions.is_array())
+            return actions;
+        // 旧客户端不支持 CodeAction literal：降级为可通过 executeCommand 执行的 Command[]
+        nlohmann::json commands = nlohmann::json::array();
+        for (auto &action : actions) {
+            if (!action.is_object())
+                continue;
+            nlohmann::json cmd;
+            cmd["title"]   = action.value("title", std::string{});
+            cmd["command"] = "dot-ls.applyEdit";
+            if (action.contains("edit"))
+                cmd["arguments"] = nlohmann::json::array({action["edit"]});
+            commands.push_back(std::move(cmd));
+        }
+        return commands;
     }
 
     // ── LSP 3.16: codeAction/resolve ──────────────────────────────────────
@@ -418,9 +503,9 @@ public:
         lsp::WorkspaceSymbolParams input;
         input.Decode(params);
         nlohmann::json arr = nlohmann::json::array();
-        for (const auto &[uri, entry] : document_->GetAllEntries()) {
-            auto syms = language_->DocumentSymbols(entry.text);
-            flattenSymbols(syms, uri, input.query, arr);
+        for (const auto &wd : CollectWorkspaceDocuments()) {
+            auto syms = language_->DocumentSymbols(wd.text);
+            flattenSymbols(syms, wd.uri, input.query, arr);
         }
         return arr;
     }
@@ -433,10 +518,7 @@ public:
         if (!doc)
             return nlohmann::json::array();
 
-        infra::formatter::FormattingOptions opts{
-            .tabSize      = input.options.tabSize,
-            .insertSpaces = input.options.insertSpaces,
-        };
+        auto           opts  = ToFormattingOptions(input.options);
         auto           edits = language_->Formatting(doc->text, opts);
         nlohmann::json arr   = nlohmann::json::array();
         for (auto &edit : edits)
@@ -452,10 +534,7 @@ public:
         if (!doc)
             return nlohmann::json::array();
 
-        infra::formatter::FormattingOptions opts{
-            .tabSize      = input.options.tabSize,
-            .insertSpaces = input.options.insertSpaces,
-        };
+        auto           opts  = ToFormattingOptions(input.options);
         auto           edits = language_->RangeFormatting(doc->text, input.range, opts);
         nlohmann::json arr   = nlohmann::json::array();
         for (auto &edit : edits)
@@ -542,10 +621,7 @@ public:
         const auto *doc = document_->Get(input.textDocument.uri);
         if (!doc)
             return nlohmann::json::array();
-        infra::formatter::FormattingOptions opts{
-            .tabSize      = input.options.tabSize,
-            .insertSpaces = input.options.insertSpaces,
-        };
+        auto           opts  = ToFormattingOptions(input.options);
         auto           edits = language_->RangesFormatting(doc->text, input.ranges, opts);
         nlohmann::json arr   = nlohmann::json::array();
         for (auto &edit : edits)
@@ -693,7 +769,13 @@ public:
 
     // ── LSP 3.17: workspaceSymbol/resolve ─────────────────────────────
     auto WorkspaceSymbolResolve(const nlohmann::json &params) -> nlohmann::json {
-        return params;
+        nlohmann::json result = params;
+        // 若客户端只拿到部分位置（仅有 uri），且 data 中带有 range，则补充完整 location
+        if (result.contains("location") && result["location"].is_object() && !result["location"].contains("range")
+            && result.contains("data") && result["data"].is_object() && result["data"].contains("range")) {
+            result["location"]["range"] = result["data"]["range"];
+        }
+        return result;
     }
 
     // ── LSP 3.17: textDocument/diagnostic ─────────────────────────────
@@ -727,22 +809,23 @@ public:
             previous[p.uri] = p.value;
 
         nlohmann::json items = nlohmann::json::array();
-        for (const auto &[uri, entry] : document_->GetAllEntries()) {
-            auto it = diagnosticCache_.find(uri);
-            if (it != diagnosticCache_.end() && previous.contains(uri) && previous[uri] == it->second.resultId) {
-                items.push_back(nlohmann::json{{"uri", uri},
-                                               {"version", entry.version},
+        for (const auto &wd : CollectWorkspaceDocuments()) {
+            const nlohmann::json version = wd.open ? nlohmann::json(wd.version) : nlohmann::json(nullptr);
+            auto                 it      = diagnosticCache_.find(wd.uri);
+            if (it != diagnosticCache_.end() && previous.contains(wd.uri) && previous[wd.uri] == it->second.resultId) {
+                items.push_back(nlohmann::json{{"uri", wd.uri},
+                                               {"version", version},
                                                {"kind", "unchanged"},
                                                {"resultId", it->second.resultId}});
                 continue;
             }
             nlohmann::json diags = nlohmann::json::array();
-            for (auto &d : language_->Diagnostics(entry.text))
+            for (auto &d : language_->Diagnostics(wd.text))
                 diags.push_back(d.Encode());
             const std::string resultId = std::to_string(++diagnosticResultCounter_);
-            diagnosticCache_[uri]      = {resultId, diags};
-            items.push_back(nlohmann::json{{"uri", uri},
-                                           {"version", entry.version},
+            diagnosticCache_[wd.uri]   = {resultId, diags};
+            items.push_back(nlohmann::json{{"uri", wd.uri},
+                                           {"version", version},
                                            {"kind", "full"},
                                            {"resultId", resultId},
                                            {"items", diags}});
@@ -754,8 +837,17 @@ public:
     auto DidRenameFiles(const nlohmann::json &params) -> nlohmann::json {
         lsp::RenameFilesParams input;
         input.Decode(params);
-        for (const auto &f : input.files)
+        for (const auto &f : input.files) {
             document_->RenameUri(f.oldUri, f.newUri);
+            RenameDocumentCaches(f.oldUri, f.newUri);
+            if (auto it = workspaceFiles_.find(f.oldUri); it != workspaceFiles_.end()) {
+                auto text = std::move(it->second);
+                workspaceFiles_.erase(it);
+                workspaceFiles_[f.newUri] = std::move(text);
+            } else if (IsInWorkspace(f.newUri)) {
+                RefreshDiskFile(f.newUri);
+            }
+        }
         return nlohmann::json::object();
     }
 
@@ -763,8 +855,103 @@ public:
     auto DidDeleteFiles(const nlohmann::json &params) -> nlohmann::json {
         lsp::DeleteFilesParams input;
         input.Decode(params);
-        for (const auto &f : input.files)
+        for (const auto &f : input.files) {
             document_->Erase(f.uri);
+            workspaceFiles_.erase(f.uri);
+            EraseDocumentCaches(f.uri);
+        }
+        return nlohmann::json::object();
+    }
+
+    // ── LSP 3.16: workspace/didCreateFiles ──────────────────────────────
+    auto DidCreateFiles(const nlohmann::json &params) -> nlohmann::json {
+        lsp::CreateFilesParams input;
+        input.Decode(params);
+        for (const auto &f : input.files) {
+            diagnosticCache_.erase(f.uri);
+            if (IsInWorkspace(f.uri))
+                RefreshDiskFile(f.uri);
+        }
+        return nlohmann::json::object();
+    }
+
+    // ── LSP 3.16: workspace/willCreateFiles / willDeleteFiles ──────────
+    auto WillCreateFiles(const nlohmann::json &params) -> nlohmann::json {
+        lsp::CreateFilesParams input;
+        input.Decode(params);
+        return nullptr;  // 当前无需在文件创建前修改其他文档
+    }
+
+    auto WillDeleteFiles(const nlohmann::json &params) -> nlohmann::json {
+        lsp::DeleteFilesParams input;
+        input.Decode(params);
+        return nullptr;  // 当前无需在文件删除前修改其他文档
+    }
+
+    // ── LSP 3.17: workspace/didChangeWatchedFiles ───────────────────────
+    auto DidChangeWatchedFiles(const nlohmann::json &params) -> nlohmann::json {
+        lsp::DidChangeWatchedFilesParams input;
+        input.Decode(params);
+        for (const auto &change : input.changes) {
+            diagnosticCache_.erase(change.uri);
+            if (change.type == static_cast<int>(lsp::FileChangeType::Deleted)) {
+                workspaceFiles_.erase(change.uri);
+                continue;
+            }
+            if (IsInWorkspace(change.uri))
+                RefreshDiskFile(change.uri);
+        }
+        return nlohmann::json::object();
+    }
+
+    // ── LSP 3.16: workspace/didChangeWorkspaceFolders ───────────────────
+    auto DidChangeWorkspaceFolders(const nlohmann::json &params) -> nlohmann::json {
+        lsp::DidChangeWorkspaceFoldersParams input;
+        input.Decode(params);
+        for (const auto &removed : input.event.removed) {
+            workspaceFolders_.erase(std::remove_if(workspaceFolders_.begin(),
+                                                   workspaceFolders_.end(),
+                                                   [&](const lsp::WorkspaceFolder &f) {
+                                                       return f.uri == removed.uri;
+                                                   }),
+                                    workspaceFolders_.end());
+        }
+        for (const auto &added : input.event.added) {
+            const bool exists
+                = std::any_of(workspaceFolders_.begin(), workspaceFolders_.end(), [&](const lsp::WorkspaceFolder &f) {
+                      return f.uri == added.uri;
+                  });
+            if (!exists)
+                workspaceFolders_.push_back(added);
+        }
+        RefreshWorkspaceIndex();
+        diagnosticCache_.clear();
+        return nlohmann::json::object();
+    }
+
+    // ── LSP 3.16: workspace/workspaceFolders 响应 ───────────────────────
+    auto SetWorkspaceFolders(const nlohmann::json &folders) -> nlohmann::json {
+        if (!folders.is_array())
+            return nlohmann::json::object();
+        workspaceFolders_.clear();
+        for (const auto &item : folders) {
+            if (!item.is_object() || !item.contains("uri") || !item["uri"].is_string())
+                continue;
+            lsp::WorkspaceFolder folder;
+            folder.uri = item["uri"].template get<std::string>();
+            if (item.contains("name") && item["name"].is_string())
+                folder.name = item["name"].template get<std::string>();
+            workspaceFolders_.push_back(std::move(folder));
+        }
+        RefreshWorkspaceIndex();
+        diagnosticCache_.clear();
+        return nlohmann::json::object();
+    }
+
+    // ── LSP 3.16: textDocument/willSave（通知）──────────────────────────────
+    auto WillSave(const nlohmann::json &params) -> nlohmann::json {
+        lsp::WillSaveTextDocumentParams input;
+        input.Decode(params);
         return nlohmann::json::object();
     }
 
@@ -788,10 +975,10 @@ public:
         input.Decode(params);
         lsp::WorkspaceEdit edit;
         for (const auto &f : input.files) {
-            for (const auto &[uri, entry] : document_->GetAllEntries()) {
-                auto edits = language_->RenameFileLinks(uri, f.oldUri, f.newUri, entry.text);
+            for (const auto &wd : CollectWorkspaceDocuments()) {
+                auto edits = language_->RenameFileLinks(wd.uri, f.oldUri, f.newUri, wd.text);
                 if (!edits.empty()) {
-                    auto &dst = edit.changes[uri];
+                    auto &dst = edit.changes[wd.uri];
                     dst.insert(dst.end(), std::make_move_iterator(edits.begin()), std::make_move_iterator(edits.end()));
                 }
             }
@@ -812,6 +999,12 @@ public:
             defaultFormatting_.tabSize = (*fmt)["tabSize"].template get<uint32_t>();
         if (fmt->contains("insertSpaces") && (*fmt)["insertSpaces"].is_boolean())
             defaultFormatting_.insertSpaces = (*fmt)["insertSpaces"].template get<bool>();
+        if (fmt->contains("trimTrailingWhitespace") && (*fmt)["trimTrailingWhitespace"].is_boolean())
+            defaultFormatting_.trimTrailingWhitespace = (*fmt)["trimTrailingWhitespace"].template get<bool>();
+        if (fmt->contains("insertFinalNewline") && (*fmt)["insertFinalNewline"].is_boolean())
+            defaultFormatting_.insertFinalNewline = (*fmt)["insertFinalNewline"].template get<bool>();
+        if (fmt->contains("trimFinalNewlines") && (*fmt)["trimFinalNewlines"].is_boolean())
+            defaultFormatting_.trimFinalNewlines = (*fmt)["trimFinalNewlines"].template get<bool>();
         return nlohmann::json{};
     }
 
@@ -831,6 +1024,51 @@ private:
     std::unique_ptr<domain::service::Language>  language_{std::make_unique<domain::service::Language>()};
     std::unique_ptr<domain::entity::Document>   document_{std::make_unique<domain::entity::Document>()};
     infra::formatter::FormattingOptions         defaultFormatting_;
+    bool                                        clientHierarchicalSymbols_{true};
+    bool                                        clientCompletionSnippetSupport_{true};
+    bool                                        clientCodeActionLiteralSupport_{true};
+    std::string                                 clientHoverMarkupKind_{"markdown"};
+
+    // 将 LSP snippet 语法降级为纯文本（供不支持 snippet 的客户端使用）：
+    // ${1:default} -> default（递归处理 default 内的占位符），$0 / ${2} / $1 -> 移除。
+    static auto SnippetToPlainText(std::string_view s) -> std::string {
+        std::string out;
+        out.reserve(s.size());
+        const auto isDigit = [](char c) {
+            return c >= '0' && c <= '9';
+        };
+        for (std::size_t i = 0; i < s.size(); ++i) {
+            if (s[i] == '$') {
+                if (i + 1 < s.size() && s[i + 1] == '{') {
+                    const auto close = s.find('}', i + 2);
+                    if (close != std::string_view::npos) {
+                        const auto colon = s.find(':', i + 2);
+                        if (colon != std::string_view::npos && colon < close)
+                            out += SnippetToPlainText(s.substr(colon + 1, close - colon - 1));
+                        i = close;
+                        continue;
+                    }
+                } else if (i + 1 < s.size() && isDigit(s[i + 1])) {
+                    ++i;
+                    while (i + 1 < s.size() && isDigit(s[i + 1]))
+                        ++i;
+                    continue;
+                }
+            }
+            out.push_back(s[i]);
+        }
+        return out;
+    }
+
+    static auto ToFormattingOptions(const lsp::FormattingOptions &in) -> infra::formatter::FormattingOptions {
+        return {
+            .tabSize                = in.tabSize,
+            .insertSpaces           = in.insertSpaces,
+            .trimTrailingWhitespace = in.trimTrailingWhitespace,
+            .insertFinalNewline     = in.insertFinalNewline,
+            .trimFinalNewlines      = in.trimFinalNewlines,
+        };
+    }
 
     struct SemanticCacheEntry {
         std::string           resultId;
@@ -846,6 +1084,135 @@ private:
     std::unordered_map<std::string, DiagnosticCacheEntry> diagnosticCache_;
     int                                                   semanticResultCounter_{0};
     int                                                   diagnosticResultCounter_{0};
+
+    void EraseDocumentCaches(const std::string &uri) {
+        diagnosticCache_.erase(uri);
+        semanticCache_.erase(uri);
+    }
+
+    void RenameDocumentCaches(const std::string &oldUri, const std::string &newUri) {
+        if (oldUri == newUri)
+            return;
+        if (auto it = diagnosticCache_.find(oldUri); it != diagnosticCache_.end()) {
+            diagnosticCache_[newUri] = std::move(it->second);
+            diagnosticCache_.erase(oldUri);
+        }
+        if (auto it = semanticCache_.find(oldUri); it != semanticCache_.end()) {
+            semanticCache_[newUri] = std::move(it->second);
+            semanticCache_.erase(oldUri);
+        }
+    }
+
+    // ── 工作区文件夹与磁盘 .dot 文件索引 ──────────────────────────────────────
+    struct WorkspaceDocument {
+        std::string  uri;
+        std::string  text;
+        bool         open{false};
+        std::int64_t version{0};
+    };
+
+    std::vector<lsp::WorkspaceFolder>            workspaceFolders_;
+    std::unordered_map<std::string, std::string> workspaceFiles_;
+
+    static auto IsDotFile(const std::filesystem::path &path) -> bool {
+        const auto ext = path.extension().string();
+        return ext == ".dot" || ext == ".gv";
+    }
+
+    auto IsInWorkspace(const std::string &uri) const -> bool {
+        const auto path = infra::common::FileUriToPath(uri);
+        if (!path)
+            return false;
+        const auto str = path->lexically_normal().generic_string();
+        for (const auto &folder : workspaceFolders_) {
+            const auto root = infra::common::FileUriToPath(folder.uri);
+            if (!root)
+                continue;
+            auto rootStr = root->lexically_normal().generic_string();
+            while (rootStr.size() > 1 && rootStr.back() == '/')
+                rootStr.pop_back();
+            if (rootStr.empty())
+                continue;
+            if (str == rootStr)
+                return true;
+            if (str.size() > rootStr.size() && str.compare(0, rootStr.size(), rootStr) == 0
+                && (rootStr.back() == '/' || str[rootStr.size()] == '/'))
+                return true;
+        }
+        return false;
+    }
+
+    static auto ReadFileText(const std::filesystem::path &path) -> std::optional<std::string> {
+        std::ifstream in(path, std::ios::binary);
+        if (!in)
+            return std::nullopt;
+        return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    }
+
+    void RefreshWorkspaceIndex() {
+        workspaceFiles_.clear();
+        for (const auto &folder : workspaceFolders_) {
+            const auto root = infra::common::FileUriToPath(folder.uri);
+            if (!root)
+                continue;
+            std::error_code ec;
+            if (!std::filesystem::is_directory(*root, ec) || ec)
+                continue;
+            std::filesystem::recursive_directory_iterator it(*root,
+                                                             std::filesystem::directory_options::skip_permission_denied,
+                                                             ec);
+            std::filesystem::recursive_directory_iterator end;
+            if (ec)
+                continue;
+            for (; it != end; it.increment(ec)) {
+                if (ec) {
+                    ec.clear();
+                    continue;
+                }
+                std::error_code fileEc;
+                if (!it->is_regular_file(fileEc) || fileEc)
+                    continue;
+                if (!IsDotFile(it->path()))
+                    continue;
+                auto text = ReadFileText(it->path());
+                if (!text)
+                    continue;
+                workspaceFiles_[infra::common::PathToFileUri(it->path().lexically_normal())] = std::move(*text);
+            }
+        }
+    }
+
+    void RefreshDiskFile(const std::string &uri) {
+        const auto path = infra::common::FileUriToPath(uri);
+        if (!path) {
+            workspaceFiles_.erase(uri);
+            return;
+        }
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(*path, ec) || ec || !IsDotFile(*path)) {
+            workspaceFiles_.erase(uri);
+            return;
+        }
+        auto text = ReadFileText(*path);
+        if (!text) {
+            workspaceFiles_.erase(uri);
+            return;
+        }
+        workspaceFiles_[uri] = std::move(*text);
+    }
+
+    auto CollectWorkspaceDocuments() const -> std::vector<WorkspaceDocument> {
+        std::map<std::string, WorkspaceDocument> docs;
+        for (const auto &[uri, text] : workspaceFiles_)
+            docs[uri] = WorkspaceDocument{uri, text, false, 0};
+        for (const auto &[uri, entry] : document_->GetAllEntries())
+            docs[uri] = WorkspaceDocument{uri, entry.text, true, entry.version};
+        std::vector<WorkspaceDocument> result;
+        result.reserve(docs.size());
+        for (auto &[uri, doc] : docs)
+            result.push_back(std::move(doc));
+        return result;
+    }
 
     static std::vector<lsp::SemanticTokensEdit> diffTokenData(const std::vector<uint32_t> &oldData,
                                                               const std::vector<uint32_t> &newData) {
@@ -874,11 +1241,13 @@ private:
         return edits;
     }
 
-    // 递归将 DocumentSymbol 层次展平为 SymbolInformation（供 workspace/symbol 使用）
+    // 递归将 DocumentSymbol 层次展平为 SymbolInformation（供 workspace/symbol 与
+    // 不支持 hierarchicalDocumentSymbolSupport 的客户端使用）
     static void flattenSymbols(const std::vector<lsp::DocumentSymbol> &syms,
                                const std::string                      &uri,
                                const std::string                      &query,
-                               nlohmann::json                         &out) {
+                               nlohmann::json                         &out,
+                               const std::string                      &container = {}) {
         for (auto sym : syms) {  // 按值拷贝以调用非 const Encode()
             bool match = query.empty() || sym.name.find(query) != std::string::npos;
             if (match) {
@@ -886,9 +1255,11 @@ private:
                 info["name"]     = sym.name;
                 info["kind"]     = static_cast<int>(sym.kind);
                 info["location"] = nlohmann::json{{"uri", uri}, {"range", sym.range.Encode()}};
+                if (!container.empty())
+                    info["containerName"] = container;
                 out.push_back(std::move(info));
             }
-            flattenSymbols(sym.children, uri, query, out);
+            flattenSymbols(sym.children, uri, query, out, sym.name);
         }
     }
 };

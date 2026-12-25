@@ -8,6 +8,8 @@
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <filesystem>
+#include <fstream>
 #include <string>
 
 // ── DotFormatter 单元测试 ─────────────────────────────────────────────────────
@@ -269,6 +271,20 @@ TEST_CASE("document link: no links in plain graph", "[link]") {
     auto                      tree  = ts.Parse(kSrc);
     auto                      links = ts.GetAttributeLinks(tree.get(), kSrc);
     REQUIRE(links.empty());
+}
+
+TEST_CASE("document link: relative image path resolves against document uri", "[link][lsp]") {
+    application::App app;
+    app.DidOpen(nlohmann::json{{"textDocument",
+                                {{"uri", "file:///tmp/project/a.dot"},
+                                 {"languageId", "dot"},
+                                 {"version", 1},
+                                 {"text", "digraph G { A [image=\"img/pic.png\", URL=\"https://example.com\"] }"}}}});
+    auto links = app.DocumentLink(nlohmann::json{{"textDocument", {{"uri", "file:///tmp/project/a.dot"}}}});
+    REQUIRE(links.is_array());
+    REQUIRE(links.size() == 2);
+    REQUIRE(links[0]["target"].template get<std::string>() == "file:///tmp/project/img/pic.png");
+    REQUIRE(links[1]["target"].template get<std::string>() == "https://example.com");
 }
 
 // ── 语义诊断测试 ──────────────────────────────────────────────────────────────
@@ -563,6 +579,30 @@ TEST_CASE("pull diagnostics: full then unchanged", "[diagnostic][3.17]") {
     REQUIRE(second["kind"].template get<std::string>() == "unchanged");
 }
 
+TEST_CASE("pull diagnostics: document change and reopen invalidate cached result", "[diagnostic][3.17]") {
+    application::App  app;
+    const std::string uri  = "file:///tmp/pull.dot";
+    const std::string bad  = "digraph G { A -- B }";
+    const std::string good = "digraph G { A -> B }";
+    app.DidOpen(nlohmann::json{{"textDocument", {{"uri", uri}, {"languageId", "dot"}, {"version", 1}, {"text", bad}}}});
+    auto first = app.Diagnostic(nlohmann::json{{"textDocument", {{"uri", uri}}}});
+    REQUIRE(first["kind"].template get<std::string>() == "full");
+    const std::string firstId = first["resultId"].template get<std::string>();
+
+    app.DidChange(nlohmann::json{{"textDocument", {{"uri", uri}, {"version", 2}}},
+                                 {"contentChanges", nlohmann::json::array({{{"text", good}}})}});
+    auto afterChange = app.Diagnostic(nlohmann::json{{"textDocument", {{"uri", uri}}}, {"previousResultId", firstId}});
+    REQUIRE(afterChange["kind"].template get<std::string>() == "full");
+    REQUIRE(afterChange["items"].empty());
+    const std::string afterId = afterChange["resultId"].template get<std::string>();
+
+    app.DidClose(nlohmann::json{{"textDocument", {{"uri", uri}}}});
+    app.DidOpen(nlohmann::json{{"textDocument", {{"uri", uri}, {"languageId", "dot"}, {"version", 1}, {"text", bad}}}});
+    auto reopened = app.Diagnostic(nlohmann::json{{"textDocument", {{"uri", uri}}}, {"previousResultId", afterId}});
+    REQUIRE(reopened["kind"].template get<std::string>() == "full");
+    REQUIRE_FALSE(reopened["items"].empty());
+}
+
 TEST_CASE("workspace diagnostics: reports open documents", "[diagnostic][workspace]") {
     application::App app;
     app.DidOpen(nlohmann::json{
@@ -645,6 +685,23 @@ TEST_CASE("references: cross-document search finds same identifier", "[reference
     REQUIRE(refs.size() >= 2);
 }
 
+TEST_CASE("references: includeDeclaration filters declaration location", "[references]") {
+    application::App app;
+    app.DidOpen(nlohmann::json{{"textDocument",
+                                {{"uri", "file:///tmp/refs.dot"},
+                                 {"languageId", "dot"},
+                                 {"version", 1},
+                                 {"text", "digraph G { A -> B -> A }"}}}});
+    auto withDecl    = app.References(nlohmann::json{{"textDocument", {{"uri", "file:///tmp/refs.dot"}}},
+                                                     {"position", {{"line", 0}, {"character", 12}}},
+                                                     {"context", {{"includeDeclaration", true}}}});
+    auto withoutDecl = app.References(nlohmann::json{{"textDocument", {{"uri", "file:///tmp/refs.dot"}}},
+                                                     {"position", {{"line", 0}, {"character", 12}}},
+                                                     {"context", {{"includeDeclaration", false}}}});
+    REQUIRE(withDecl.size() == 2);
+    REQUIRE(withoutDecl.size() == 1);
+}
+
 TEST_CASE("rename: cross-document edits target same identifier", "[rename][workspace]") {
     application::App app;
     app.DidOpen(nlohmann::json{
@@ -682,6 +739,35 @@ TEST_CASE("code action: offers quickfix for wrong edge direction", "[codeAction]
     REQUIRE(found);
 }
 
+TEST_CASE("code action: context.only filters action kinds", "[codeAction][3.16]") {
+    application::App app;
+    app.DidOpen(nlohmann::json{
+        {"textDocument",
+         {{"uri", "file:///tmp/ca.dot"}, {"languageId", "dot"}, {"version", 1}, {"text", "digraph G { A -- B }"}}}});
+    const auto range
+        = nlohmann::json{{"start", {{"line", 0}, {"character", 0}}}, {"end", {{"line", 0}, {"character", 20}}}};
+    auto call = [&](std::initializer_list<const char *> only) {
+        auto onlyJson = nlohmann::json::array();
+        for (const auto *k : only)
+            onlyJson.push_back(k);
+        return app.CodeAction(nlohmann::json{{"textDocument", {{"uri", "file:///tmp/ca.dot"}}},
+                                             {"range", range},
+                                             {"context", {{"only", onlyJson}}}});
+    };
+
+    auto quickfixes = call({"quickfix"});
+    REQUIRE_FALSE(quickfixes.empty());
+    for (auto &a : quickfixes)
+        REQUIRE(a["kind"].template get<std::string>() == "quickfix");
+
+    auto sources = call({"source"});
+    REQUIRE_FALSE(sources.empty());
+    for (auto &a : sources)
+        REQUIRE(a["kind"].template get<std::string>() == "source");
+
+    REQUIRE(call({"refactor"}).empty());
+}
+
 // ── Call / Type Hierarchy 真实数据 + inlayHint resolve ──────────────────────
 
 TEST_CASE("inlay hint: resolve capability advertised", "[lsp][capability][3.17]") {
@@ -708,6 +794,8 @@ TEST_CASE("call hierarchy: incoming and outgoing edges", "[callHierarchy][3.16]"
     REQUIRE(incoming.is_array());
     REQUIRE_FALSE(incoming.empty());
     REQUIRE(incoming[0]["from"]["name"].template get<std::string>() == "A");
+    // fromRanges 应指向调用方（A）在文档中的位置，而不是被调用方（B）
+    REQUIRE(incoming[0]["fromRanges"][0]["start"]["character"].template get<std::uint64_t>() == 12);
     auto outgoing = app.CallHierarchyOutgoingCalls(nlohmann::json{{"item", item}});
     REQUIRE(outgoing.is_array());
     REQUIRE_FALSE(outgoing.empty());
@@ -820,12 +908,14 @@ TEST_CASE("client capabilities: decode workspace configuration flag", "[lsp][cap
     REQUIRE(caps.workspaceConfiguration);
 }
 
-TEST_CASE("lifecycle: advertise workspaceSymbolProvider resolveProvider", "[lsp][capability]") {
+TEST_CASE("lifecycle: advertise workspaceSymbolProvider resolveSupport", "[lsp][capability]") {
     domain::service::Lifecycle lifecycle;
     lsp::InitializeParams      params;
     auto                       result   = lifecycle.Initialize(params);
     auto                       capsJson = result.capabilities.Encode();
-    REQUIRE(capsJson["workspaceSymbolProvider"]["resolveProvider"].template get<bool>());
+    REQUIRE(capsJson["workspaceSymbolProvider"]["resolveSupport"]["properties"].is_array());
+    REQUIRE(capsJson["workspaceSymbolProvider"]["resolveSupport"]["properties"][0].template get<std::string>()
+            == "location");
 }
 
 TEST_CASE("settings: apply formatting options used by willSaveWaitUntil", "[settings][willSave]") {
@@ -860,6 +950,482 @@ TEST_CASE("client capabilities: decode window workDoneProgress flag", "[lsp][cap
     lsp::ClientCapabilities caps;
     caps.Decode(nlohmann::json{{"window", {{"workDoneProgress", true}}}});
     REQUIRE(caps.windowWorkDoneProgress);
+}
+
+TEST_CASE("client capabilities: decode document symbol / hover / foldingRange refresh", "[lsp][capability]") {
+    lsp::ClientCapabilities caps;
+    caps.Decode(nlohmann::json{{"textDocument",
+                                {{"documentSymbol", {{"hierarchicalDocumentSymbolSupport", true}}},
+                                 {"hover", {{"contentFormat", nlohmann::json::array({"plaintext", "markdown"})}}}}},
+                               {"workspace", {{"foldingRange", {{"refreshSupport", true}}}}}});
+    REQUIRE(caps.hierarchicalDocumentSymbolSupport);
+    REQUIRE(caps.hoverContentFormats.size() == 2);
+    REQUIRE(caps.hoverContentFormats[0] == "plaintext");
+    REQUIRE(caps.foldingRangeRefreshSupport);
+}
+
+TEST_CASE("document symbol: respects hierarchicalDocumentSymbolSupport", "[symbol][lsp]") {
+    const std::string uri = "file:///tmp/sym.dot";
+    const std::string src = "digraph G { A -> B }";
+    {
+        application::App app;
+        app.Initialize(nlohmann::json{{"capabilities", nlohmann::json::object()}});
+        app.DidOpen(
+            nlohmann::json{{"textDocument", {{"uri", uri}, {"languageId", "dot"}, {"version", 1}, {"text", src}}}});
+        auto syms = app.DocumentSymbol(nlohmann::json{{"textDocument", {{"uri", uri}}}});
+        REQUIRE(syms.is_array());
+        REQUIRE_FALSE(syms.empty());
+        REQUIRE(syms[0].contains("location"));
+        REQUIRE_FALSE(syms[0].contains("children"));
+        REQUIRE_FALSE(syms[0].contains("selectionRange"));
+    }
+    {
+        application::App app;
+        app.Initialize(nlohmann::json{
+            {"capabilities", {{"textDocument", {{"documentSymbol", {{"hierarchicalDocumentSymbolSupport", true}}}}}}}});
+        app.DidOpen(
+            nlohmann::json{{"textDocument", {{"uri", uri}, {"languageId", "dot"}, {"version", 1}, {"text", src}}}});
+        auto syms = app.DocumentSymbol(nlohmann::json{{"textDocument", {{"uri", uri}}}});
+        REQUIRE(syms.is_array());
+        REQUIRE_FALSE(syms.empty());
+        REQUIRE(syms[0].contains("selectionRange"));
+        REQUIRE_FALSE(syms[0].contains("location"));
+    }
+}
+
+TEST_CASE("hover: respects client contentFormat", "[hover][lsp]") {
+    const std::string uri = "file:///tmp/hover.dot";
+    const std::string src = "digraph G { A -> B }";
+    {
+        application::App app;
+        app.Initialize(nlohmann::json{
+            {"capabilities",
+             {{"textDocument", {{"hover", {{"contentFormat", nlohmann::json::array({"plaintext"})}}}}}}}});
+        app.DidOpen(
+            nlohmann::json{{"textDocument", {{"uri", uri}, {"languageId", "dot"}, {"version", 1}, {"text", src}}}});
+        auto hover = app.Hover(
+            nlohmann::json{{"textDocument", {{"uri", uri}}}, {"position", {{"line", 0}, {"character", 2}}}});
+        REQUIRE(hover.is_object());
+        REQUIRE(hover["contents"]["kind"].template get<std::string>() == "plaintext");
+        REQUIRE(hover["contents"]["value"].template get<std::string>().find("**") == std::string::npos);
+    }
+    {
+        application::App app;
+        app.Initialize(nlohmann::json{
+            {"capabilities",
+             {{"textDocument", {{"hover", {{"contentFormat", nlohmann::json::array({"markdown"})}}}}}}}});
+        app.DidOpen(
+            nlohmann::json{{"textDocument", {{"uri", uri}, {"languageId", "dot"}, {"version", 1}, {"text", src}}}});
+        auto hover = app.Hover(
+            nlohmann::json{{"textDocument", {{"uri", uri}}}, {"position", {{"line", 0}, {"character", 2}}}});
+        REQUIRE(hover.is_object());
+        REQUIRE(hover["contents"]["kind"].template get<std::string>() == "markdown");
+        REQUIRE(hover["contents"]["value"].template get<std::string>().find("**") != std::string::npos);
+    }
+}
+
+TEST_CASE("formatter: honors trimTrailingWhitespace and insertFinalNewline", "[formatter]") {
+    const std::string                   src = "digraph G {\n// hello   \nA -> B\n}";
+    infra::formatter::FormattingOptions opts;
+    opts.trimTrailingWhitespace = true;
+    opts.insertFinalNewline     = false;
+    auto result                 = infra::formatter::DotFormatter::Format(src, opts);
+    REQUIRE_FALSE(result.empty());
+    REQUIRE(result.find("hello   ") == std::string::npos);
+    REQUIRE(result.find("hello") != std::string::npos);
+    REQUIRE(result.back() != '\n');
+}
+
+TEST_CASE("formatting: applies request formatting options", "[formatting][lsp]") {
+    application::App  app;
+    const std::string uri = "file:///tmp/fmt.dot";
+    app.DidOpen(nlohmann::json{
+        {"textDocument",
+         {{"uri", uri}, {"languageId", "dot"}, {"version", 1}, {"text", "digraph G {\n// hi   \nA -> B\n}\n"}}}});
+    auto edits = app.Formatting(nlohmann::json{{"textDocument", {{"uri", uri}}},
+                                               {"options",
+                                                {{"tabSize", 2},
+                                                 {"insertSpaces", true},
+                                                 {"trimTrailingWhitespace", true},
+                                                 {"insertFinalNewline", false},
+                                                 {"trimFinalNewlines", true}}}});
+    REQUIRE(edits.is_array());
+    REQUIRE_FALSE(edits.empty());
+    const auto text = edits[0]["newText"].template get<std::string>();
+    REQUIRE(text.find("hi   ") == std::string::npos);
+    REQUIRE(text.find("hi") != std::string::npos);
+    REQUIRE_FALSE(text.empty());
+    REQUIRE(text.back() != '\n');
+}
+
+TEST_CASE("settings: apply trim and final newline options", "[settings]") {
+    application::App app;
+    app.ApplySettings(nlohmann::json{{"formatting", {{"insertFinalNewline", false}}}});
+    app.DidOpen(nlohmann::json{
+        {"textDocument",
+         {{"uri", "file:///tmp/set2.dot"}, {"languageId", "dot"}, {"version", 1}, {"text", "digraph G { A -> B }"}}}});
+    auto edits
+        = app.WillSaveWaitUntil(nlohmann::json{{"textDocument", {{"uri", "file:///tmp/set2.dot"}}}, {"reason", 1}});
+    REQUIRE(edits.is_array());
+    REQUIRE_FALSE(edits.empty());
+    const auto text = edits[0]["newText"].template get<std::string>();
+    REQUIRE_FALSE(text.empty());
+    REQUIRE(text.back() != '\n');
+}
+
+TEST_CASE("workspace: indexes workspace folder files and handles file events", "[workspace][index]") {
+    namespace fs        = std::filesystem;
+    const auto      dir = fs::temp_directory_path() / "dot-ls-test-workspace-index";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+    {
+        std::ofstream out(dir / "a.dot");
+        out << "digraph A {\n  X\n  Y\n}\n";
+    }
+    {
+        std::ofstream out(dir / "b.dot");
+        out << "digraph B {\n  X\n  Z\n}\n";
+    }
+    const std::string dirUri = infra::common::PathToFileUri(dir);
+    const std::string aUri   = infra::common::PathToFileUri((dir / "a.dot").lexically_normal());
+    const std::string bUri   = infra::common::PathToFileUri((dir / "b.dot").lexically_normal());
+
+    application::App app;
+    app.Initialize(nlohmann::json{{"capabilities", nlohmann::json::object()},
+                                  {"workspaceFolders", nlohmann::json::array({{{"uri", dirUri}, {"name", "ws"}}})}});
+
+    auto countName = [](const nlohmann::json &syms, const std::string &name) {
+        int n = 0;
+        for (const auto &s : syms) {
+            if (s.contains("name") && s["name"].is_string() && s["name"].template get<std::string>() == name)
+                ++n;
+        }
+        return n;
+    };
+    auto symsX = app.WorkspaceSymbol(nlohmann::json{{"query", "X"}});
+    REQUIRE(countName(symsX, "X") >= 2);
+
+    auto wsDiags = app.WorkspaceDiagnostic(nlohmann::json{{"previousResultIds", nlohmann::json::array()}});
+    REQUIRE(wsDiags["items"].is_array());
+    REQUIRE(wsDiags["items"].size() >= 2);
+
+    // 打开 b.dot 后，跨文档 references 应包含磁盘上的 a.dot
+    app.DidOpen(nlohmann::json{
+        {"textDocument",
+         {{"uri", bUri}, {"languageId", "dot"}, {"version", 1}, {"text", "digraph B {\n  X\n  Z\n}\n"}}}});
+    auto refs   = app.References(nlohmann::json{{"textDocument", {{"uri", bUri}}},
+                                                {"position", {{"line", 1}, {"character", 2}}},
+                                                {"context", {{"includeDeclaration", true}}}});
+    bool foundA = false;
+    for (const auto &loc : refs) {
+        if (loc["uri"].template get<std::string>() == aUri)
+            foundA = true;
+    }
+    REQUIRE(foundA);
+    app.DidClose(nlohmann::json{{"textDocument", {{"uri", bUri}}}});
+    // 关闭后仍应从磁盘索引到 b.dot
+    REQUIRE(countName(app.WorkspaceSymbol(nlohmann::json{{"query", "X"}}), "X") >= 2);
+
+    // watched files 更新 a.dot 内容后索引同步
+    {
+        std::ofstream out(dir / "a.dot", std::ios::trunc);
+        out << "digraph A {\n  Q\n  Y\n}\n";
+    }
+    app.DidChangeWatchedFiles(nlohmann::json{{"changes", nlohmann::json::array({{{"uri", aUri}, {"type", 2}}})}});
+    REQUIRE(countName(app.WorkspaceSymbol(nlohmann::json{{"query", "Q"}}), "Q") == 1);
+    REQUIRE(countName(app.WorkspaceSymbol(nlohmann::json{{"query", "X"}}), "X") == 1);
+
+    // didCreateFiles / didDeleteFiles 更新索引
+    {
+        std::ofstream out(dir / "c.dot");
+        out << "digraph C {\n  NEWNODE\n}\n";
+    }
+    const std::string cUri = infra::common::PathToFileUri((dir / "c.dot").lexically_normal());
+    app.DidCreateFiles(nlohmann::json{{"files", nlohmann::json::array({{{"uri", cUri}}})}});
+    REQUIRE(countName(app.WorkspaceSymbol(nlohmann::json{{"query", "NEWNODE"}}), "NEWNODE") == 1);
+    fs::remove(dir / "c.dot", ec);
+    app.DidDeleteFiles(nlohmann::json{{"files", nlohmann::json::array({{{"uri", cUri}}})}});
+    REQUIRE(app.WorkspaceSymbol(nlohmann::json{{"query", "NEWNODE"}}).empty());
+
+    fs::remove_all(dir, ec);
+}
+
+TEST_CASE("workspace: didChangeWorkspaceFolders adds and removes folders", "[workspace][folders]") {
+    namespace fs        = std::filesystem;
+    const auto      dir = fs::temp_directory_path() / "dot-ls-test-workspace-folders";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+    {
+        std::ofstream out(dir / "f.dot");
+        out << "digraph F {\n  FOLDER_NODE\n}\n";
+    }
+    const std::string dirUri = infra::common::PathToFileUri(dir);
+    application::App  app;
+    app.Initialize(nlohmann::json{{"capabilities", nlohmann::json::object()}});
+    REQUIRE(app.WorkspaceSymbol(nlohmann::json{{"query", "FOLDER_NODE"}}).empty());
+
+    app.DidChangeWorkspaceFolders(
+        nlohmann::json{{"event",
+                        {{"added", nlohmann::json::array({{{"uri", dirUri}, {"name", "ws"}}})},
+                         {"removed", nlohmann::json::array()}}}});
+    REQUIRE_FALSE(app.WorkspaceSymbol(nlohmann::json{{"query", "FOLDER_NODE"}}).empty());
+
+    app.DidChangeWorkspaceFolders(
+        nlohmann::json{{"event",
+                        {{"added", nlohmann::json::array()},
+                         {"removed", nlohmann::json::array({{{"uri", dirUri}, {"name", "ws"}}})}}}});
+    REQUIRE(app.WorkspaceSymbol(nlohmann::json{{"query", "FOLDER_NODE"}}).empty());
+
+    fs::remove_all(dir, ec);
+}
+
+TEST_CASE("client capabilities: decode workspaceFolders support", "[lsp][capability]") {
+    lsp::ClientCapabilities caps;
+    caps.Decode(nlohmann::json{{"workspace", {{"workspaceFolders", true}}}});
+    REQUIRE(caps.workspaceFoldersSupport);
+}
+
+TEST_CASE("diagnostics: push notification includes document version", "[diagnostic][lsp]") {
+    application::App app;
+    app.DidOpen(nlohmann::json{
+        {"textDocument",
+         {{"uri", "file:///tmp/ver.dot"}, {"languageId", "dot"}, {"version", 7}, {"text", "digraph G { A -- B }"}}}});
+    auto diag = app.Diagnose(nlohmann::json{{"textDocument", {{"uri", "file:///tmp/ver.dot"}}}});
+    REQUIRE(diag.is_object());
+    REQUIRE(diag["version"].template get<std::int64_t>() == 7);
+}
+
+TEST_CASE("diagnostic: encodes optional fields", "[diagnostic]") {
+    lsp::Diagnostic d;
+    d.range.start.line     = 0;
+    d.range.end.line       = 1;
+    d.severity             = lsp::DiagnosticSeverity::Error;
+    d.source               = "dot-ls";
+    d.message              = "boom";
+    d.code                 = "E001";
+    d.codeDescription.href = "https://example.com/E001";
+    d.tags                 = {lsp::DiagnosticTag::Unnecessary, lsp::DiagnosticTag::Deprecated};
+    lsp::DiagnosticRelatedInformation rel;
+    rel.location.uri   = "file:///tmp/a.dot";
+    rel.location.range = d.range;
+    rel.message        = "related";
+    d.relatedInformation.push_back(rel);
+    d.data = "payload";
+    auto j = d.Encode();
+    REQUIRE(j["code"].template get<std::string>() == "E001");
+    REQUIRE(j["codeDescription"]["href"].template get<std::string>() == "https://example.com/E001");
+    REQUIRE(j["tags"].size() == 2);
+    REQUIRE(j["tags"][0].template get<int>() == static_cast<int>(lsp::DiagnosticTag::Unnecessary));
+    REQUIRE(j["relatedInformation"].size() == 1);
+    REQUIRE(j["relatedInformation"][0]["message"].template get<std::string>() == "related");
+    REQUIRE(j["data"].template get<std::string>() == "payload");
+}
+
+TEST_CASE("client capabilities: decode pull diagnostics and applyEdit", "[lsp][capability]") {
+    lsp::ClientCapabilities caps;
+    caps.Decode(nlohmann::json{{"textDocument", {{"diagnostic", nlohmann::json::object()}}},
+                               {"workspace", {{"applyEdit", true}}}});
+    REQUIRE(caps.pullDiagnosticsSupport);
+    REQUIRE(caps.applyEditSupport);
+}
+
+TEST_CASE("willSave: notification handler accepts params", "[willSave][3.16]") {
+    application::App app;
+    auto result = app.WillSave(nlohmann::json{{"textDocument", {{"uri", "file:///tmp/ws.dot"}}}, {"reason", 1}});
+    REQUIRE(result.is_object());
+}
+
+TEST_CASE("workspace symbol resolve: fills missing location range from data", "[workspace][symbol]") {
+    application::App app;
+    auto             resolved = app.WorkspaceSymbolResolve(nlohmann::json{
+                    {"name", "X"},
+                    {"kind", 13},
+                    {"location", {{"uri", "file:///tmp/a.dot"}}},
+                    {"data", {{"range", {{"start", {{"line", 0}, {"character", 0}}}, {"end", {{"line", 0}, {"character", 1}}}}}}}});
+    REQUIRE(resolved["location"].contains("range"));
+    REQUIRE(resolved["location"]["range"]["start"]["line"].template get<int>() == 0);
+}
+
+TEST_CASE("client capabilities: decode completion snippet support", "[lsp][capability]") {
+    lsp::ClientCapabilities caps;
+    caps.Decode(nlohmann::json{{"textDocument", {{"completion", {{"completionItem", {{"snippetSupport", true}}}}}}}});
+    REQUIRE(caps.completionSnippetSupport);
+}
+
+TEST_CASE("completion: downgrades snippets when client does not support them", "[completion][lsp]") {
+    application::App app;
+    app.Initialize(nlohmann::json{
+        {"capabilities", {{"textDocument", {{"completion", {{"completionItem", {{"snippetSupport", false}}}}}}}}}});
+    auto list = app.Completion(nlohmann::json{{"textDocument", {{"uri", "file:///tmp/c.dot"}}},
+                                              {"position", {{"line", 0}, {"character", 0}}}});
+    REQUIRE(list["items"].is_array());
+    REQUIRE_FALSE(list["items"].empty());
+    bool foundSubgraph = false;
+    for (const auto &item : list["items"]) {
+        if (item.contains("insertTextFormat"))
+            REQUIRE(item["insertTextFormat"].template get<int>() != static_cast<int>(lsp::InsertTextFormat::Snippet));
+        if (item["label"].template get<std::string>() == "subgraph") {
+            foundSubgraph = true;
+            if (item.contains("insertText"))
+                REQUIRE(item["insertText"].template get<std::string>().find("${") == std::string::npos);
+        }
+    }
+    REQUIRE(foundSubgraph);
+}
+
+TEST_CASE("completion: keeps snippets when client supports them", "[completion][lsp]") {
+    application::App app;
+    app.Initialize(nlohmann::json{
+        {"capabilities", {{"textDocument", {{"completion", {{"completionItem", {{"snippetSupport", true}}}}}}}}}});
+    auto list = app.Completion(nlohmann::json{{"textDocument", {{"uri", "file:///tmp/c.dot"}}},
+                                              {"position", {{"line", 0}, {"character", 0}}}});
+    REQUIRE(list["items"].is_array());
+    bool foundSnippet = false;
+    for (const auto &item : list["items"]) {
+        if (item.contains("insertTextFormat")
+            && item["insertTextFormat"].template get<int>() == static_cast<int>(lsp::InsertTextFormat::Snippet))
+            foundSnippet = true;
+    }
+    REQUIRE(foundSnippet);
+}
+
+TEST_CASE("signature help: decodes context", "[signatureHelp][lsp]") {
+    lsp::SignatureHelpParams params;
+    params.Decode(nlohmann::json{{"textDocument", {{"uri", "file:///tmp/a.dot"}}},
+                                 {"position", {{"line", 1}, {"character", 2}}},
+                                 {"context",
+                                  {{"triggerKind", 2},
+                                   {"triggerCharacter", "="},
+                                   {"isRetrigger", true},
+                                   {"activeSignatureHelp", nlohmann::json::object()}}}});
+    REQUIRE(params.textDocument.uri == "file:///tmp/a.dot");
+    REQUIRE(params.position.line == 1);
+    REQUIRE(params.context.triggerKind == 2);
+    REQUIRE(params.context.triggerCharacter == "=");
+    REQUIRE(params.context.isRetrigger);
+    REQUIRE(params.context.activeSignatureHelp.is_object());
+}
+
+TEST_CASE("completion item: encodes extended fields", "[completion]") {
+    lsp::CompletionItem item;
+    item.label         = "label";
+    item.kind          = lsp::CompletionItemKind::Property;
+    item.detail        = "detail";
+    item.documentation = "doc";
+    item.tags          = {lsp::CompletionItemTag::Deprecated};
+    item.deprecated    = true;
+    item.preselect     = true;
+    item.sortText      = "s";
+    item.filterText    = "f";
+    lsp::CompletionItemLabelDetails ld;
+    ld.detail                      = "ld";
+    ld.description                 = "desc";
+    item.labelDetails              = ld;
+    item.insertText                = "ins";
+    item.insertTextFormat          = lsp::InsertTextFormat::PlainText;
+    item.textEdit.range.start.line = 0;
+    item.textEdit.range.end.line   = 1;
+    item.textEdit.newText          = "rep";
+    lsp::TextEdit add;
+    add.newText = "add";
+    item.additionalTextEdits.push_back(add);
+    item.commitCharacters = {";"};
+    lsp::Command cmd;
+    cmd.title     = "t";
+    cmd.command   = "c";
+    cmd.arguments = {nlohmann::json("arg")};
+    item.command  = cmd;
+    item.data     = std::any(nlohmann::json{{"k", 1}});
+
+    auto j = item.Encode();
+    REQUIRE(j["tags"].size() == 1);
+    REQUIRE(j["deprecated"].template get<bool>());
+    REQUIRE(j["preselect"].template get<bool>());
+    REQUIRE(j["sortText"].template get<std::string>() == "s");
+    REQUIRE(j["filterText"].template get<std::string>() == "f");
+    REQUIRE(j["labelDetails"]["detail"].template get<std::string>() == "ld");
+    REQUIRE(j["labelDetails"]["description"].template get<std::string>() == "desc");
+    REQUIRE(j["textEdit"]["newText"].template get<std::string>() == "rep");
+    REQUIRE(j["additionalTextEdits"].size() == 1);
+    REQUIRE(j["commitCharacters"].size() == 1);
+    REQUIRE(j["command"]["title"].template get<std::string>() == "t");
+    REQUIRE(j["command"]["arguments"].size() == 1);
+    REQUIRE(j["data"]["k"].template get<int>() == 1);
+}
+
+TEST_CASE("workspace file operations: willCreateFiles / willDeleteFiles decode params", "[workspace][files]") {
+    application::App app;
+    auto             created
+        = app.WillCreateFiles(nlohmann::json{{"files", nlohmann::json::array({{{"uri", "file:///tmp/new.dot"}}})}});
+    REQUIRE(created.is_null());
+    auto deleted
+        = app.WillDeleteFiles(nlohmann::json{{"files", nlohmann::json::array({{{"uri", "file:///tmp/old.dot"}}})}});
+    REQUIRE(deleted.is_null());
+}
+
+TEST_CASE("client capabilities: decode codeActionLiteralSupport", "[lsp][capability]") {
+    lsp::ClientCapabilities caps;
+    caps.Decode(
+        nlohmann::json{{"textDocument", {{"codeAction", {{"codeActionLiteralSupport", nlohmann::json::object()}}}}}});
+    REQUIRE(caps.codeActionLiteralSupport);
+}
+
+TEST_CASE("code action: falls back to commands for legacy clients", "[codeAction][lsp]") {
+    application::App app;
+    app.Initialize(nlohmann::json{{"capabilities", nlohmann::json::object()}});
+    app.DidOpen(nlohmann::json{{"textDocument",
+                                {{"uri", "file:///tmp/ca-legacy.dot"},
+                                 {"languageId", "dot"},
+                                 {"version", 1},
+                                 {"text", "digraph G { A -- B }"}}}});
+    auto actions = app.CodeAction(nlohmann::json{
+        {"textDocument", {{"uri", "file:///tmp/ca-legacy.dot"}}},
+        {"range", {{"start", {{"line", 0}, {"character", 0}}}, {"end", {{"line", 0}, {"character", 20}}}}},
+        {"context", {{"diagnostics", nlohmann::json::array()}}}});
+    REQUIRE(actions.is_array());
+    REQUIRE_FALSE(actions.empty());
+    for (const auto &a : actions) {
+        REQUIRE(a.contains("title"));
+        REQUIRE(a["command"].template get<std::string>() == "dot-ls.applyEdit");
+        REQUIRE(a.contains("arguments"));
+        REQUIRE(a["arguments"].size() == 1);
+        REQUIRE(a["arguments"][0].contains("changes"));
+    }
+}
+
+TEST_CASE("code action: returns literals when client supports them", "[codeAction][lsp]") {
+    application::App app;
+    app.Initialize(nlohmann::json{
+        {"capabilities",
+         {{"textDocument", {{"codeAction", {{"codeActionLiteralSupport", nlohmann::json::object()}}}}}}}});
+    app.DidOpen(nlohmann::json{{"textDocument",
+                                {{"uri", "file:///tmp/ca-lit.dot"},
+                                 {"languageId", "dot"},
+                                 {"version", 1},
+                                 {"text", "digraph G { A -- B }"}}}});
+    auto actions = app.CodeAction(nlohmann::json{
+        {"textDocument", {{"uri", "file:///tmp/ca-lit.dot"}}},
+        {"range", {{"start", {{"line", 0}, {"character", 0}}}, {"end", {{"line", 0}, {"character", 20}}}}},
+        {"context", {{"diagnostics", nlohmann::json::array()}}}});
+    REQUIRE(actions.is_array());
+    REQUIRE_FALSE(actions.empty());
+    for (const auto &a : actions) {
+        REQUIRE(a.contains("kind"));
+        REQUIRE(a.contains("edit"));
+        REQUIRE_FALSE(a.contains("command"));
+    }
+}
+
+TEST_CASE("executeCommand: dot-ls.applyEdit returns workspace edit payload", "[executeCommand][lsp]") {
+    application::App app;
+    auto             result = app.ExecuteCommand(
+        nlohmann::json{{"command", "dot-ls.applyEdit"},
+                                   {"arguments", nlohmann::json::array({nlohmann::json{{"changes", nlohmann::json::object()}}})}});
+    REQUIRE(result.is_object());
+    REQUIRE(result.contains("edit"));
+    REQUIRE(result["edit"].contains("changes"));
 }
 
 TEST_CASE("cancel registry: marks current and pending requests", "[cancel]") {

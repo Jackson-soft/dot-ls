@@ -171,12 +171,31 @@ struct DiagnosticRelatedInformation : public Protocol {
 
 struct Diagnostic : public Protocol {
     auto Encode() -> nlohmann::json override {
-        return nlohmann::json{
+        nlohmann::json j{
             {"range", range.Encode()},
             {"severity", static_cast<int>(severity)},
             {"source", source},
             {"message", message},
         };
+        if (!code.empty())
+            j["code"] = code;
+        if (!codeDescription.href.empty())
+            j["codeDescription"] = nlohmann::json{{"href", codeDescription.href}};
+        if (!tags.empty()) {
+            auto arr = nlohmann::json::array();
+            for (const auto tag : tags)
+                arr.push_back(static_cast<int>(tag));
+            j["tags"] = std::move(arr);
+        }
+        if (!relatedInformation.empty()) {
+            auto arr = nlohmann::json::array();
+            for (auto &r : relatedInformation)
+                arr.push_back(nlohmann::json{{"location", r.location.Encode()}, {"message", r.message}});
+            j["relatedInformation"] = std::move(arr);
+        }
+        if (!data.empty())
+            j["data"] = data;
+        return j;
     }
 
     Range                                     range;
@@ -191,6 +210,29 @@ struct Diagnostic : public Protocol {
 };
 
 struct Command : public Protocol {
+    auto Encode() -> nlohmann::json override {
+        nlohmann::json j{{"title", title}, {"command", command}};
+        if (!arguments.empty()) {
+            auto arr = nlohmann::json::array();
+            for (const auto &arg : arguments) {
+                if (const auto *v = std::any_cast<nlohmann::json>(&arg))
+                    arr.push_back(*v);
+                else if (const auto *v = std::any_cast<std::string>(&arg))
+                    arr.push_back(*v);
+                else if (const auto *v = std::any_cast<bool>(&arg))
+                    arr.push_back(*v);
+                else if (const auto *v = std::any_cast<int>(&arg))
+                    arr.push_back(*v);
+                else if (const auto *v = std::any_cast<std::int64_t>(&arg))
+                    arr.push_back(*v);
+                else
+                    arr.push_back(nullptr);
+            }
+            j["arguments"] = std::move(arr);
+        }
+        return j;
+    }
+
     std::string           title;
     std::string           command;
     std::vector<std::any> arguments;
@@ -305,15 +347,51 @@ struct CompletionItem : public Protocol {
         auto output     = nlohmann::json::object();
         output["label"] = label;
         output["kind"]  = static_cast<int>(kind);
-        if (!detail.empty()) {
+        if (!detail.empty())
             output["detail"] = detail;
-        }
-        if (!documentation.empty()) {
+        if (!documentation.empty())
             output["documentation"] = documentation;
+        if (!tags.empty()) {
+            auto arr = nlohmann::json::array();
+            for (const auto tag : tags)
+                arr.push_back(static_cast<int>(tag));
+            output["tags"] = std::move(arr);
+        }
+        if (deprecated)
+            output["deprecated"] = true;
+        if (preselect)
+            output["preselect"] = true;
+        if (sortText.has_value())
+            output["sortText"] = *sortText;
+        if (filterText.has_value())
+            output["filterText"] = *filterText;
+        if (labelDetails.has_value()) {
+            nlohmann::json ld{{"detail", labelDetails->detail}};
+            if (labelDetails->description.has_value())
+                ld["description"] = *labelDetails->description;
+            output["labelDetails"] = std::move(ld);
         }
         if (!insertText.empty()) {
             output["insertText"]       = insertText;
             output["insertTextFormat"] = static_cast<int>(insertTextFormat);
+        }
+        if (!textEdit.newText.empty())
+            output["textEdit"] = textEdit.Encode();
+        if (!additionalTextEdits.empty()) {
+            auto arr = nlohmann::json::array();
+            for (auto &edit : additionalTextEdits)
+                arr.push_back(edit.Encode());
+            output["additionalTextEdits"] = std::move(arr);
+        }
+        if (!commitCharacters.empty())
+            output["commitCharacters"] = commitCharacters;
+        if (command.has_value())
+            output["command"] = command->Encode();
+        if (data.has_value()) {
+            if (const auto *v = std::any_cast<nlohmann::json>(&*data))
+                output["data"] = *v;
+            else if (const auto *v = std::any_cast<std::string>(&*data))
+                output["data"] = *v;
         }
         return output;
     }
@@ -341,11 +419,9 @@ struct CompletionItem : public Protocol {
 
 struct CompletionOptions : public WorkDoneProgressOptions {
     auto Encode() -> nlohmann::json override {
-        auto output = nlohmann::json::object();
+        auto output                 = nlohmann::json::object();
         output["triggerCharacters"] = triggerCharacters;
         output["resolveProvider"]   = resolveProvider;
-        // 告知客户端支持 snippet insertTextFormat
-        output["completionItem"] = nlohmann::json{{"snippetSupport", true}};
         return output;
     }
 

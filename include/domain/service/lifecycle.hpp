@@ -121,6 +121,7 @@ public:
         result.capabilities.executeCommandProvider.commands = {
             "dot-ls.formatDocument",
             "dot-ls.validate",
+            "dot-ls.applyEdit",
         };
 
         // 启用 Signature Help（属性值上下文：= 触发，[ 重触发）

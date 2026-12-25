@@ -15,6 +15,7 @@
 #include <nlohmann/json.hpp>
 #include <set>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -245,9 +246,9 @@ public:
             from.range          = toLspRange(text, e.fromLine, e.fromChar, e.fromEndLine, e.fromEndChar);
             from.selectionRange = from.range;
             nlohmann::json call;
-            call["from"] = from.Encode();
-            call["fromRanges"]
-                = nlohmann::json::array({toLspRange(text, e.toLine, e.toChar, e.toEndLine, e.toEndChar).Encode()});
+            call["from"]       = from.Encode();
+            call["fromRanges"] = nlohmann::json::array(
+                {toLspRange(text, e.fromLine, e.fromChar, e.fromEndLine, e.fromEndChar).Encode()});
             arr.push_back(std::move(call));
         }
         return arr;
@@ -304,7 +305,8 @@ public:
     }
 
     // ── Hover ────────────────────────────────────────────────────────────────
-    auto Hover(uint32_t line, uint32_t col, const std::string &text) -> lsp::Hover {
+    auto Hover(uint32_t line, uint32_t col, const std::string &text, std::string_view markupKind = "markdown")
+        -> lsp::Hover {
         const uint32_t    byteCol = toByteCol(text, line, col);
         const std::string word    = wordAt(text, line, byteCol);
         if (word.empty())
@@ -314,8 +316,9 @@ public:
         if (it == docs.end())
             return {};
         lsp::Hover result;
-        result.contents.kind  = "markdown";
-        result.contents.value = it->second;
+        const bool plaintext  = markupKind == "plaintext";
+        result.contents.kind  = plaintext ? "plaintext" : "markdown";
+        result.contents.value = plaintext ? MarkdownToPlainText(it->second) : it->second;
         return result;
     }
 
@@ -441,13 +444,21 @@ public:
         return atPos->name;
     }
 
-    auto ReferencesByName(const std::string &name, const std::string &uri, const std::string &text)
-        -> std::vector<lsp::Location> {
+    auto ReferencesByName(const std::string &name,
+                          const std::string &uri,
+                          const std::string &text,
+                          bool               includeDeclaration = true) -> std::vector<lsp::Location> {
         auto                       tree = parseCached(text);
         std::vector<lsp::Location> result;
+        bool                       first = true;
         for (const auto &id : ts_.GetIdentifiers(tree, text)) {
             if (id.name != name)
                 continue;
+            if (first) {
+                first = false;
+                if (!includeDeclaration)
+                    continue;  // 首个出现视为声明，includeDeclaration=false 时排除
+            }
             lsp::Location loc;
             loc.uri   = uri;
             loc.range = toLspRange(text, id.startLine, id.startChar, id.startLine, id.startChar + id.length);
@@ -613,53 +624,75 @@ public:
     }
 
     // ── Code Action（格式化 + 关键字规范化）────────────────────────────────────
-    auto CodeActions(const std::string &uri, const std::string &text, const lsp::Range &range) -> nlohmann::json {
+    auto CodeActions(const std::string                         &uri,
+                     const std::string                         &text,
+                     const lsp::Range                          &range,
+                     const std::vector<std::string>            &only = {},
+                     const infra::formatter::FormattingOptions &opts = {}) -> nlohmann::json {
         nlohmann::json arr = nlohmann::json::array();
 
+        // LSP CodeActionContext.only 过滤：请求的种类可以是动作种类的共同前缀
+        // （例如 only=["source"] 匹配 "source" / "source.fixAll"）。
+        const auto kindRequested = [&](std::string_view kind) {
+            if (only.empty())
+                return true;
+            for (const auto &requested : only) {
+                if (kind == requested)
+                    return true;
+                if (kind.size() > requested.size() && kind.rfind(requested, 0) == 0 && kind[requested.size()] == '.')
+                    return true;
+            }
+            return false;
+        };
+
         // ── QuickFix：修正有向/无向边方向不匹配 ───────────────────────────
-        for (auto &diag : Diagnostics(text)) {
-            const bool overlaps = diag.range.start.line <= range.end.line && diag.range.end.line >= range.start.line;
-            if (!overlaps)
-                continue;
-            std::string replacement;
-            if (diag.message.find("Undirected edge '--'") != std::string::npos)
-                replacement = "->";
-            else if (diag.message.find("Directed edge '->'") != std::string::npos)
-                replacement = "--";
-            else
-                continue;
+        if (kindRequested("quickfix")) {
+            for (auto &diag : Diagnostics(text)) {
+                const bool overlaps
+                    = diag.range.start.line <= range.end.line && diag.range.end.line >= range.start.line;
+                if (!overlaps)
+                    continue;
+                std::string replacement;
+                if (diag.message.find("Undirected edge '--'") != std::string::npos)
+                    replacement = "->";
+                else if (diag.message.find("Directed edge '->'") != std::string::npos)
+                    replacement = "--";
+                else
+                    continue;
 
-            lsp::WorkspaceEdit edit;
-            lsp::TextEdit      te;
-            te.range          = diag.range;
-            te.newText        = replacement;
-            edit.changes[uri] = {std::move(te)};
+                lsp::WorkspaceEdit edit;
+                lsp::TextEdit      te;
+                te.range          = diag.range;
+                te.newText        = replacement;
+                edit.changes[uri] = {std::move(te)};
 
-            nlohmann::json action;
-            action["title"]       = replacement == "->" ? "Change edge to '->'" : "Change edge to '--'";
-            action["kind"]        = "quickfix";
-            action["isPreferred"] = true;
-            action["diagnostics"] = nlohmann::json::array({diag.Encode()});
-            action["edit"]        = edit.Encode();
-            arr.push_back(std::move(action));
+                nlohmann::json action;
+                action["title"]       = replacement == "->" ? "Change edge to '->'" : "Change edge to '--'";
+                action["kind"]        = "quickfix";
+                action["isPreferred"] = true;
+                action["diagnostics"] = nlohmann::json::array({diag.Encode()});
+                action["edit"]        = edit.Encode();
+                arr.push_back(std::move(action));
+            }
         }
 
         // ── Source：格式化整个文档 ───────────────────────────────────────
-        infra::formatter::FormattingOptions opts;
-        auto                                formatted = infra::formatter::DotFormatter::Format(text, opts);
-        if (!formatted.empty() && formatted != text) {
-            lsp::WorkspaceEdit edit;
-            lsp::TextEdit      te;
-            te.range          = wholeDocRange(text);
-            te.newText        = std::move(formatted);
-            edit.changes[uri] = {std::move(te)};
+        if (kindRequested("source")) {
+            auto formatted = infra::formatter::DotFormatter::Format(text, opts);
+            if (!formatted.empty() && formatted != text) {
+                lsp::WorkspaceEdit edit;
+                lsp::TextEdit      te;
+                te.range          = wholeDocRange(text);
+                te.newText        = std::move(formatted);
+                edit.changes[uri] = {std::move(te)};
 
-            nlohmann::json action;
-            action["title"]       = "Format Document";
-            action["kind"]        = "source";
-            action["isPreferred"] = true;
-            action["edit"]        = edit.Encode();
-            arr.push_back(std::move(action));
+                nlohmann::json action;
+                action["title"]       = "Format Document";
+                action["kind"]        = "source";
+                action["isPreferred"] = true;
+                action["edit"]        = edit.Encode();
+                arr.push_back(std::move(action));
+            }
         }
         return arr;
     }
@@ -720,10 +753,12 @@ public:
     }
 
     // ── DocumentLinks（image / URL 属性值可点击）──────────────────────────────
-    auto DocumentLinks(const std::string &text) -> std::vector<lsp::DocumentLink> {
+    auto DocumentLinks(const std::string &docUri, const std::string &text) -> std::vector<lsp::DocumentLink> {
         auto                           tree    = parseCached(text);
         auto                           entries = ts_.GetAttributeLinks(tree, text);
         std::vector<lsp::DocumentLink> result;
+        const auto                     docPath = infra::common::FileUriToPath(docUri);
+        const auto docDir = docPath ? docPath->parent_path().lexically_normal() : std::filesystem::path{};
         for (const auto &e : entries) {
             lsp::DocumentLink dl;
             dl.range = toLspRange(text, e.startLine, e.startChar, e.endLine, e.endChar);
@@ -731,7 +766,17 @@ public:
                 dl.target  = e.value;
                 dl.tooltip = "Open URL: " + e.value;
             } else {
-                dl.target  = (e.value.find("://") == std::string::npos) ? ("file://" + e.value) : e.value;
+                if (e.value.find("://") != std::string::npos) {
+                    dl.target = e.value;
+                } else if (docPath) {
+                    const std::filesystem::path valuePath(e.value);
+                    const std::filesystem::path resolved = valuePath.is_absolute()
+                                                             ? valuePath.lexically_normal()
+                                                             : (docDir / valuePath).lexically_normal();
+                    dl.target                            = infra::common::PathToFileUri(resolved);
+                } else {
+                    dl.target = e.value;
+                }
                 dl.tooltip = "Open image: " + e.value;
             }
             result.push_back(std::move(dl));
@@ -797,10 +842,12 @@ public:
     }
 
     // ── ExecuteCommand（返回 workspace/applyEdit 参数，null 表示无操作）──────
-    auto ExecuteCommand(const std::string &command, const std::string &uri, const std::string &text) -> nlohmann::json {
+    auto ExecuteCommand(const std::string                         &command,
+                        const std::string                         &uri,
+                        const std::string                         &text,
+                        const infra::formatter::FormattingOptions &opts = {}) -> nlohmann::json {
         if (command == "dot-ls.formatDocument") {
-            infra::formatter::FormattingOptions opts;
-            auto                                formatted = infra::formatter::DotFormatter::Format(text, opts);
+            auto formatted = infra::formatter::DotFormatter::Format(text, opts);
             if (formatted.empty() || formatted == text)
                 return nullptr;
             lsp::TextEdit edit;
@@ -1081,6 +1128,29 @@ private:
     }
 
     // ── 按行分割 ─────────────────────────────────────────────────────────────
+    // 将简单的 Markdown 文本转换为纯文本（供 client hover.contentFormat 只支持 plaintext 时使用）
+    static auto MarkdownToPlainText(std::string_view md) -> std::string {
+        std::string out;
+        out.reserve(md.size());
+        for (std::size_t i = 0; i < md.size(); ++i) {
+            if (md.compare(i, 3, "```") == 0) {
+                i += 2;
+                // 跳过代码围栏后的 info string（如 dot），保留其后的换行
+                while (i + 1 < md.size() && md[i + 1] != '\n' && md[i + 1] != '\r')
+                    ++i;
+                continue;
+            }
+            if (md[i] == '*' && i + 1 < md.size() && md[i + 1] == '*') {
+                ++i;
+                continue;
+            }
+            if (md[i] == '`')
+                continue;
+            out.push_back(md[i]);
+        }
+        return out;
+    }
+
     static auto splitLines(const std::string &text) -> std::vector<std::string> {
         std::vector<std::string> lines;
         std::string              cur;

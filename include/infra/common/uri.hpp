@@ -38,6 +38,34 @@ inline std::string PercentDecode(std::string_view in) {
     return out;
 }
 
+inline std::string PercentEncodePath(std::string_view in) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string           out;
+    out.reserve(in.size());
+    for (const unsigned char c : in) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+            || c == '.' || c == '~' || c == '/' || c == ':') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('%');
+            out.push_back(kHex[c >> 4]);
+            out.push_back(kHex[c & 0x0F]);
+        }
+    }
+    return out;
+}
+
+// 将本地路径转为 file:// URI（路径分隔符统一为 '/'，必要时进行百分号编码）。
+inline std::string PathToFileUri(const std::filesystem::path &path) {
+    std::string p = path.generic_string();
+#ifdef _WIN32
+    // C:/path -> /C:/path，使 file:///C:/path 符合规范
+    if (!p.empty() && p[0] != '/')
+        p.insert(p.begin(), '/');
+#endif
+    return "file://" + PercentEncodePath(p);
+}
+
 // 将 file:// URI 转为本地路径；非 file scheme 返回 nullopt。
 inline std::optional<std::filesystem::path> FileUriToPath(std::string_view uri) {
     constexpr std::string_view kPrefix = "file://";

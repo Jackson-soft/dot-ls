@@ -145,4 +145,34 @@ struct DeleteFilesParams : public Protocol {
     std::vector<FileDelete> files;
 };
 
+// ── LSP 3.17: workspace/didChangeWatchedFiles ──────────────────────────────
+
+enum class FileChangeType : int { Created = 1, Changed = 2, Deleted = 3 };
+
+struct FileEvent : public Protocol {
+    void Decode(const nlohmann::json &input) override {
+        if (input.contains("uri") && input["uri"].is_string())
+            uri = input["uri"].template get<std::string>();
+        if (input.contains("type") && input["type"].is_number_integer())
+            type = input["type"].template get<int>();
+    }
+
+    std::string uri;
+    int         type{0};
+};
+
+struct DidChangeWatchedFilesParams : public Protocol {
+    void Decode(const nlohmann::json &input) override {
+        if (input.contains("changes") && input["changes"].is_array()) {
+            for (const auto &c : input["changes"]) {
+                FileEvent ev;
+                ev.Decode(c);
+                changes.push_back(std::move(ev));
+            }
+        }
+    }
+
+    std::vector<FileEvent> changes;
+};
+
 }  // namespace lsp

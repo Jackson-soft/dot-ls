@@ -18,6 +18,9 @@ namespace infra::formatter {
 struct FormattingOptions {
     uint32_t tabSize{4};
     bool     insertSpaces{true};  // true = 空格，false = 制表符
+    bool     trimTrailingWhitespace{false};
+    bool     insertFinalNewline{true};
+    bool     trimFinalNewlines{false};
 };
 
 class DotFormatter {
@@ -50,13 +53,39 @@ public:
         std::string out;
         out.reserve(source.size() + 64);
         fmtSourceFile(root, source, opts, out);
-        if (!out.empty() && out.back() != '\n')
+        if (opts.trimTrailingWhitespace)
+            out = trimTrailingWhitespace(out);
+        if (opts.trimFinalNewlines) {
+            while (!out.empty() && (out.back() == '\n' || out.back() == '\r'))
+                out.pop_back();
+        }
+        if (opts.insertFinalNewline && !out.empty() && out.back() != '\n')
             out += '\n';
         return out;
     }
 
 private:
     // ── 工具函数 ─────────────────────────────────────────────────────────────
+
+    // 去除每行末尾的空格 / 制表符 / CR
+    static auto trimTrailingWhitespace(const std::string &in) -> std::string {
+        std::string out;
+        out.reserve(in.size());
+        std::size_t i = 0;
+        while (i < in.size()) {
+            const auto        nl      = in.find('\n', i);
+            const std::size_t lineEnd = (nl == std::string::npos) ? in.size() : nl;
+            std::size_t       end     = lineEnd;
+            while (end > i && (in[end - 1] == ' ' || in[end - 1] == '\t' || in[end - 1] == '\r'))
+                --end;
+            out.append(in, i, end - i);
+            if (nl == std::string::npos)
+                break;
+            out.push_back('\n');
+            i = nl + 1;
+        }
+        return out;
+    }
 
     static auto ind(int depth, const FormattingOptions &opts) -> std::string {
         if (opts.insertSpaces)

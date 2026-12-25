@@ -201,7 +201,7 @@ struct ReferenceContext : public Protocol {
             includeDeclaration = input["includeDeclaration"].template get<bool>();
     }
 
-    bool includeDeclaration{false};
+    bool includeDeclaration{true};
 };
 
 struct ReferenceParams : public Protocol {
@@ -705,16 +705,37 @@ struct ExecuteCommandParams : public Protocol {
 
 // ── SignatureHelp ─────────────────────────────────────────────────────────────
 
+struct SignatureHelpContext : public Protocol {
+    void Decode(const nlohmann::json &input) override {
+        if (input.contains("triggerKind") && input["triggerKind"].is_number_integer())
+            triggerKind = input["triggerKind"].template get<int>();
+        if (input.contains("triggerCharacter") && input["triggerCharacter"].is_string())
+            triggerCharacter = input["triggerCharacter"].template get<std::string>();
+        if (input.contains("isRetrigger") && input["isRetrigger"].is_boolean())
+            isRetrigger = input["isRetrigger"].template get<bool>();
+        if (input.contains("activeSignatureHelp") && input["activeSignatureHelp"].is_object())
+            activeSignatureHelp = input["activeSignatureHelp"];
+    }
+
+    int            triggerKind{1};  // 1=Invoked, 2=TriggerCharacter, 3=ContentChange
+    std::string    triggerCharacter;
+    bool           isRetrigger{false};
+    nlohmann::json activeSignatureHelp;
+};
+
 struct SignatureHelpParams : public Protocol {
     void Decode(const nlohmann::json &input) override {
         if (input.contains("textDocument"))
             textDocument.Decode(input["textDocument"]);
         if (input.contains("position"))
             position.Decode(input["position"]);
+        if (input.contains("context") && input["context"].is_object())
+            context.Decode(input["context"]);
     }
 
     TextDocumentIdentifier textDocument;
     Position               position;
+    SignatureHelpContext   context;
 };
 
 struct ParameterInformation : public Protocol {

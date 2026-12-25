@@ -264,7 +264,7 @@ struct ServerCapabilities : public Protocol {
             }
         }
         if (workspaceSymbolProvider)
-            json["workspaceSymbolProvider"] = nlohmann::json{{"resolveProvider", true}};
+            json["workspaceSymbolProvider"] = nlohmann::json{{"resolveSupport", {{"properties", {"location"}}}}};
 
         if (inlineCompletionProvider)
             json["inlineCompletionProvider"] = true;
@@ -388,6 +388,41 @@ struct ClientCapabilities : public Protocol {
             if (win.contains("workDoneProgress") && win["workDoneProgress"].is_boolean())
                 windowWorkDoneProgress = win["workDoneProgress"].template get<bool>();
         }
+        // textDocument.documentSymbol.hierarchicalDocumentSymbolSupport / textDocument.hover.contentFormat /
+        // textDocument.diagnostic
+        if (json.contains("textDocument") && json["textDocument"].is_object()) {
+            const auto &td = json["textDocument"];
+            if (td.contains("diagnostic") && td["diagnostic"].is_object())
+                pullDiagnosticsSupport = true;
+            if (td.contains("documentSymbol") && td["documentSymbol"].is_object()) {
+                const auto &ds = td["documentSymbol"];
+                if (ds.contains("hierarchicalDocumentSymbolSupport")
+                    && ds["hierarchicalDocumentSymbolSupport"].is_boolean())
+                    hierarchicalDocumentSymbolSupport = ds["hierarchicalDocumentSymbolSupport"].template get<bool>();
+            }
+            if (td.contains("hover") && td["hover"].is_object()) {
+                const auto &h = td["hover"];
+                if (h.contains("contentFormat") && h["contentFormat"].is_array()) {
+                    for (const auto &fmt : h["contentFormat"]) {
+                        if (fmt.is_string())
+                            hoverContentFormats.push_back(fmt.template get<std::string>());
+                    }
+                }
+            }
+            if (td.contains("completion") && td["completion"].is_object()) {
+                const auto &comp = td["completion"];
+                if (comp.contains("completionItem") && comp["completionItem"].is_object()) {
+                    const auto &ci = comp["completionItem"];
+                    if (ci.contains("snippetSupport") && ci["snippetSupport"].is_boolean())
+                        completionSnippetSupport = ci["snippetSupport"].template get<bool>();
+                }
+            }
+            if (td.contains("codeAction") && td["codeAction"].is_object()) {
+                const auto &ca = td["codeAction"];
+                if (ca.contains("codeActionLiteralSupport") && ca["codeActionLiteralSupport"].is_object())
+                    codeActionLiteralSupport = true;
+            }
+        }
         // workspace.didChangeWatchedFiles.dynamicRegistration
         if (json.contains("workspace") && json["workspace"].is_object()) {
             const auto &ws = json["workspace"];
@@ -398,6 +433,10 @@ struct ClientCapabilities : public Protocol {
             }
             if (ws.contains("configuration") && ws["configuration"].is_boolean())
                 workspaceConfiguration = ws["configuration"].template get<bool>();
+            if (ws.contains("workspaceFolders") && ws["workspaceFolders"].is_boolean())
+                workspaceFoldersSupport = ws["workspaceFolders"].template get<bool>();
+            if (ws.contains("applyEdit") && ws["applyEdit"].is_boolean())
+                applyEditSupport = ws["applyEdit"].template get<bool>();
             const auto wsFlag = [&](const char *key, bool &out) {
                 if (ws.contains(key) && ws[key].is_object() && ws[key].contains("refreshSupport")
                     && ws[key]["refreshSupport"].is_boolean())
@@ -408,18 +447,27 @@ struct ClientCapabilities : public Protocol {
             wsFlag("inlayHint", inlayHintRefreshSupport);
             wsFlag("codeLens", codeLensRefreshSupport);
             wsFlag("inlineValue", inlineValueRefreshSupport);
+            wsFlag("foldingRange", foldingRangeRefreshSupport);
         }
     }
 
     std::vector<std::string> positionEncodings;
     bool                     didChangeWatchedFilesDynamicRegistration{false};
     bool                     workspaceConfiguration{false};
+    bool                     workspaceFoldersSupport{false};
     bool                     windowWorkDoneProgress{false};
     bool                     diagnosticsRefreshSupport{false};
     bool                     semanticTokensRefreshSupport{false};
     bool                     inlayHintRefreshSupport{false};
     bool                     codeLensRefreshSupport{false};
     bool                     inlineValueRefreshSupport{false};
+    bool                     foldingRangeRefreshSupport{false};
+    bool                     hierarchicalDocumentSymbolSupport{false};
+    std::vector<std::string> hoverContentFormats;
+    bool                     pullDiagnosticsSupport{false};
+    bool                     applyEditSupport{false};
+    bool                     completionSnippetSupport{false};
+    bool                     codeActionLiteralSupport{false};
 };
 
 struct WorkspaceFolder : public Protocol {
