@@ -20,6 +20,7 @@
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -885,7 +886,22 @@ public:
     auto WillDeleteFiles(const nlohmann::json &params) -> nlohmann::json {
         lsp::DeleteFilesParams input;
         input.Decode(params);
-        return nullptr;  // 当前无需在文件删除前修改其他文档
+        std::set<std::string> deletedPaths;
+        for (const auto &f : input.files) {
+            if (auto path = infra::common::FileUriToPath(f.uri))
+                deletedPaths.insert(path->lexically_normal().generic_string());
+        }
+        if (deletedPaths.empty())
+            return nullptr;
+        lsp::WorkspaceEdit edit;
+        for (const auto &wd : CollectWorkspaceDocuments()) {
+            auto edits = language_->RemoveFileLinks(wd.uri, deletedPaths, wd.text);
+            if (!edits.empty())
+                edit.changes[wd.uri] = std::move(edits);
+        }
+        if (edit.changes.empty())
+            return nullptr;
+        return edit.Encode();
     }
 
     // ── LSP 3.17: workspace/didChangeWatchedFiles ───────────────────────

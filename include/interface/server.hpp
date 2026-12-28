@@ -10,6 +10,7 @@
 #include "protocol/lsp/basic.hpp"
 #include "protocol/lsp/flag.hpp"
 
+#include <algorithm>
 #include <array>
 #include <boost/asio.hpp>
 #include <boost/asio/awaitable.hpp>
@@ -293,6 +294,18 @@ private:
         params["token"] = token;
         params["value"] = value;
         sendNotification("$/progress", params);
+    }
+
+    // ── 辅助：将结果按块以 $/progress 部分结果形式发送 ─────────────────────
+    void sendPartialResultChunks(const nlohmann::json &token, const nlohmann::json &array) {
+        constexpr std::size_t kChunkSize = 100;
+        for (std::size_t i = 0; i < array.size(); i += kChunkSize) {
+            nlohmann::json    chunk = nlohmann::json::array();
+            const std::size_t end   = std::min(i + kChunkSize, array.size());
+            for (std::size_t j = i; j < end; ++j)
+                chunk.push_back(array[j]);
+            sendProgress(token, chunk);
+        }
     }
 
     // ── 将格式化响应追加到发送队列 ──────────────────────────────────────────────
@@ -910,6 +923,26 @@ private:
                     if (clientApplyEditSupport_)
                         sendServerRequest("workspace/applyEdit", result);
                     result = nullptr;  // LSP 规范：executeCommand 本身返回 null
+                }
+
+                // 若客户端提供 partialResultToken，则将可流式的结果通过 $/progress 分块发送，
+                // 最终响应返回空集合（客户端按规范合并部分结果）。
+                if (!isNotification) {
+                    const nlohmann::json partialParams = request->Params();
+                    if (partialParams.is_object() && partialParams.contains("partialResultToken")) {
+                        const nlohmann::json token = partialParams["partialResultToken"];
+                        if (method == "workspace/symbol" || method == "textDocument/references"
+                            || method == "textDocument/documentSymbol") {
+                            if (result.is_array()) {
+                                sendPartialResultChunks(token, result);
+                                result = nlohmann::json::array();
+                            }
+                        } else if (method == "workspace/diagnostic" && result.is_object() && result.contains("items")
+                                   && result["items"].is_array()) {
+                            sendPartialResultChunks(token, result["items"]);
+                            result["items"] = nlohmann::json::array();
+                        }
+                    }
                 }
 
                 // 仅对有 id 的请求（非通知）发送响应；若处理期间被取消则返回 RequestCancelled

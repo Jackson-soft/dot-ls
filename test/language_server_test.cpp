@@ -1428,6 +1428,40 @@ TEST_CASE("executeCommand: dot-ls.applyEdit returns workspace edit payload", "[e
     REQUIRE(result["edit"].contains("changes"));
 }
 
+TEST_CASE("lifecycle: advertise completion labelDetailsSupport", "[lsp][capability]") {
+    domain::service::Lifecycle lifecycle;
+    lsp::InitializeParams      params;
+    auto                       result   = lifecycle.Initialize(params);
+    auto                       capsJson = result.capabilities.Encode();
+    REQUIRE(result.capabilities.completionProvider.labelDetailsSupport);
+    REQUIRE(capsJson["completionProvider"]["completionItem"]["labelDetailsSupport"].template get<bool>());
+}
+
+TEST_CASE("workspace/willDeleteFiles removes image attributes referencing deleted file", "[workspace][deleteFiles]") {
+    application::App  app;
+    const std::string uri = "file:///tmp/proj/a.dot";
+    app.DidOpen(nlohmann::json{{"textDocument",
+                                {{"uri", uri},
+                                 {"languageId", "dot"},
+                                 {"version", 1},
+                                 {"text",
+                                  "digraph G {\n"
+                                  "  A [shape=box, image=\"img/pic.png\"]\n"
+                                  "  B [image=\"img/pic.png\", shape=ellipse]\n"
+                                  "  C [image=\"img/other.png\"]\n"
+                                  "  D [URL=\"img/pic.png\"]\n"
+                                  "}\n"}}}});
+    auto edit = app.WillDeleteFiles(
+        nlohmann::json{{"files", nlohmann::json::array({{{"uri", "file:///tmp/proj/img/pic.png"}}})}});
+    REQUIRE(edit.is_object());
+    REQUIRE(edit.contains("changes"));
+    REQUIRE(edit["changes"].contains(uri));
+    const auto &edits = edit["changes"][uri];
+    REQUIRE(edits.size() == 2);
+    for (const auto &e : edits)
+        REQUIRE(e["newText"].template get<std::string>().empty());
+}
+
 TEST_CASE("cancel registry: marks current and pending requests", "[cancel]") {
     infra::common::BeginRequest("i:1");
     REQUIRE_FALSE(infra::common::IsCanceled());

@@ -155,6 +155,42 @@ public:
         return edits;
     }
 
+    // ── LSP 3.16: workspace/willDeleteFiles —— 移除指向被删文件的 image 属性 ──
+    auto RemoveFileLinks(const std::string &docUri, const std::set<std::string> &deletedPaths, const std::string &text)
+        -> std::vector<lsp::TextEdit> {
+        const auto docPath = infra::common::FileUriToPath(docUri);
+        if (!docPath)
+            return {};
+        const auto                 docDir = docPath->parent_path().lexically_normal();
+        auto                       tree   = parseCached(text);
+        std::vector<lsp::TextEdit> edits;
+        for (const auto &e : ts_.GetAttributeLinks(tree, text)) {
+            if (e.attrName == "URL" || e.attrName == "url")
+                continue;
+            if (e.value.find("://") != std::string::npos)
+                continue;
+            const std::filesystem::path valuePath(e.value);
+            const std::filesystem::path resolved
+                = (valuePath.is_absolute() ? valuePath : (docDir / valuePath)).lexically_normal();
+            if (!deletedPaths.contains(resolved.generic_string()))
+                continue;
+            auto              endLine = e.attrEndLine;
+            auto              endChar = e.attrEndChar;
+            const std::string lineText(infra::common::LineTextAt(text, endLine));
+            std::size_t       pos = endChar;
+            while (pos < lineText.size() && (lineText[pos] == ' ' || lineText[pos] == '\t'))
+                ++pos;
+            // 如果属性后面紧跟分隔符 , 或 ;，一并删除，避免留下前导分隔符导致语法错误
+            if (pos < lineText.size() && (lineText[pos] == ',' || lineText[pos] == ';'))
+                endChar = static_cast<decltype(endChar)>(pos + 1);
+            lsp::TextEdit te;
+            te.range   = toLspRange(text, e.attrStartLine, e.attrStartChar, endLine, endChar);
+            te.newText = "";
+            edits.push_back(std::move(te));
+        }
+        return edits;
+    }
+
     // ── LSP 3.17: Inline Value（展示图统计）───────────────────────────
     auto InlineValues(const std::string &text, const lsp::Range &range) -> std::vector<lsp::InlineValueText> {
         auto                              tree  = parseCached(text);

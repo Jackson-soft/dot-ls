@@ -422,11 +422,14 @@ struct CompletionOptions : public WorkDoneProgressOptions {
         auto output                 = nlohmann::json::object();
         output["triggerCharacters"] = triggerCharacters;
         output["resolveProvider"]   = resolveProvider;
+        if (labelDetailsSupport)
+            output["completionItem"] = nlohmann::json{{"labelDetailsSupport", true}};
         return output;
     }
 
     std::vector<std::string> triggerCharacters;
     std::vector<std::string> allCommitCharacters;
     bool                     resolveProvider{false};
+    bool                     labelDetailsSupport{false};
 };
 }  // namespace lsp

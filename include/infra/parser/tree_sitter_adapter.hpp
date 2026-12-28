@@ -74,6 +74,7 @@ struct LinkEntry {
     uint32_t    startLine, startChar, endLine, endChar;
     std::string value;     // 原始值（去引号）
     std::string attrName;  // "image" 或 "URL"
+    uint32_t    attrStartLine{0}, attrStartChar{0}, attrEndLine{0}, attrEndChar{0};
 };
 
 // 颜色属性值（用于 documentColor / colorPresentation）
@@ -531,9 +532,16 @@ public:
                 cleaned = cleaned.substr(1, cleaned.size() - 2);
             if (cleaned.empty())
                 return;
-            auto sp = ts_node_start_point(valNode);
-            auto ep = ts_node_end_point(valNode);
-            result.push_back({sp.row, sp.column, ep.row, ep.column, cleaned, name});
+            auto      sp = ts_node_start_point(valNode);
+            auto      ep = ts_node_end_point(valNode);
+            LinkEntry entry{sp.row, sp.column, ep.row, ep.column, cleaned, name};
+            auto      asp       = ts_node_start_point(node);
+            auto      aep       = ts_node_end_point(node);
+            entry.attrStartLine = asp.row;
+            entry.attrStartChar = asp.column;
+            entry.attrEndLine   = aep.row;
+            entry.attrEndChar   = aep.column;
+            result.push_back(std::move(entry));
         });
         return result;
     }

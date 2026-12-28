@@ -50,8 +50,9 @@ public:
         result.capabilities.textDocumentSync.willSaveWaitUntil = true;
 
         // 启用代码补全
-        result.capabilities.completionProvider.resolveProvider   = true;
-        result.capabilities.completionProvider.triggerCharacters = {".", "[", "="};
+        result.capabilities.completionProvider.resolveProvider     = true;
+        result.capabilities.completionProvider.labelDetailsSupport = true;
+        result.capabilities.completionProvider.triggerCharacters   = {".", "[", "="};
 
         // 启用 Hover
         result.capabilities.hoverProvider = true;
