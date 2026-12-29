@@ -35,10 +35,11 @@ public:
     auto Initialize(const nlohmann::json &params) -> nlohmann::json {
         auto input = lsp::InitializeParams();
         input.Decode(params);
-        clientHierarchicalSymbols_      = input.capabilities.hierarchicalDocumentSymbolSupport;
-        clientCompletionSnippetSupport_ = input.capabilities.completionSnippetSupport;
-        clientCodeActionLiteralSupport_ = input.capabilities.codeActionLiteralSupport;
-        clientHoverMarkupKind_          = "markdown";
+        clientHierarchicalSymbols_            = input.capabilities.hierarchicalDocumentSymbolSupport;
+        clientCompletionSnippetSupport_       = input.capabilities.completionSnippetSupport;
+        clientCodeActionLiteralSupport_       = input.capabilities.codeActionLiteralSupport;
+        clientWorkspaceSymbolResolveLocation_ = input.capabilities.workspaceSymbolResolveLocationSupport;
+        clientHoverMarkupKind_                = "markdown";
         for (const auto &fmt : input.capabilities.hoverContentFormats) {
             if (fmt == "markdown" || fmt == "plaintext") {
                 clientHoverMarkupKind_ = fmt;
@@ -52,6 +53,15 @@ public:
             lsp::WorkspaceFolder folder;
             folder.uri = input.rootUri;
             workspaceFolders_.push_back(std::move(folder));
+        } else if (workspaceFolders_.empty() && !input.rootPath.empty()) {
+            // 兼容旧客户端：没有 workspaceFolders / rootUri 时退回 rootPath
+            std::error_code ec;
+            const auto      abs = std::filesystem::absolute(input.rootPath, ec);
+            if (!ec) {
+                lsp::WorkspaceFolder folder;
+                folder.uri = infra::common::PathToFileUri(abs.lexically_normal());
+                workspaceFolders_.push_back(std::move(folder));
+            }
         }
         RefreshWorkspaceIndex();
         return lifecycle_->Initialize(input).Encode();
@@ -75,8 +85,11 @@ public:
         auto result = document_->DidSave(input).Encode();
         diagnosticCache_.erase(input.textDocument.uri);
         if (IsInWorkspace(input.textDocument.uri)) {
-            if (const auto *doc = document_->Get(input.textDocument.uri))
+            if (const auto *doc = document_->Get(input.textDocument.uri)) {
                 workspaceFiles_[input.textDocument.uri] = doc->text;
+                if (const auto path = infra::common::FileUriToPath(input.textDocument.uri))
+                    UpdateWorkspaceFileMeta(input.textDocument.uri, *path);
+            }
         }
         return result;
     }
@@ -99,7 +112,7 @@ public:
         if (IsInWorkspace(input.textDocument.uri))
             RefreshDiskFile(input.textDocument.uri);
         else
-            workspaceFiles_.erase(input.textDocument.uri);
+            EraseWorkspaceFile(input.textDocument.uri);
         return result;
     }
 
@@ -506,7 +519,7 @@ public:
         nlohmann::json arr = nlohmann::json::array();
         for (const auto &wd : CollectWorkspaceDocuments()) {
             auto syms = language_->DocumentSymbols(wd.text);
-            flattenSymbols(syms, wd.uri, input.query, arr);
+            flattenSymbols(syms, wd.uri, input.query, arr, {}, clientWorkspaceSymbolResolveLocation_);
         }
         return arr;
     }
@@ -708,19 +721,31 @@ public:
     auto CallHierarchyIncomingCalls(const nlohmann::json &params) -> nlohmann::json {
         lsp::CallHierarchyIncomingCallsParams input;
         input.Decode(params);
-        const auto *doc = document_->Get(input.item.uri);
-        if (!doc)
-            return nlohmann::json::array();
-        return language_->CallHierarchyIncoming(input.item, input.item.uri, doc->text);
+        // 跨工作区所有文档（含磁盘索引）聚合调用方
+        nlohmann::json result = nlohmann::json::array();
+        for (const auto &wd : CollectWorkspaceDocuments()) {
+            auto incoming = language_->CallHierarchyIncoming(input.item, wd.uri, wd.text);
+            if (!incoming.is_array())
+                continue;
+            for (auto &entry : incoming)
+                result.push_back(std::move(entry));
+        }
+        return result;
     }
 
     auto CallHierarchyOutgoingCalls(const nlohmann::json &params) -> nlohmann::json {
         lsp::CallHierarchyOutgoingCallsParams input;
         input.Decode(params);
-        const auto *doc = document_->Get(input.item.uri);
-        if (!doc)
-            return nlohmann::json::array();
-        return language_->CallHierarchyOutgoing(input.item, input.item.uri, doc->text);
+        // 跨工作区所有文档（含磁盘索引）聚合被调用方
+        nlohmann::json result = nlohmann::json::array();
+        for (const auto &wd : CollectWorkspaceDocuments()) {
+            auto outgoing = language_->CallHierarchyOutgoing(input.item, wd.uri, wd.text);
+            if (!outgoing.is_array())
+                continue;
+            for (auto &entry : outgoing)
+                result.push_back(std::move(entry));
+        }
+        return result;
     }
 
     // ── LSP 3.17: textDocument/prepareTypeHierarchy ─────────────────────────
@@ -745,10 +770,10 @@ public:
     auto TypeHierarchySupertypes(const nlohmann::json &params) -> nlohmann::json {
         lsp::TypeHierarchySupertypesParams input;
         input.Decode(params);
-        const auto *doc = document_->Get(input.item.uri);
-        if (!doc)
+        auto text = FindDocumentText(input.item.uri);
+        if (!text)
             return nlohmann::json::array();
-        auto           items = language_->TypeHierarchySupertypes(input.item, input.item.uri, doc->text);
+        auto           items = language_->TypeHierarchySupertypes(input.item, input.item.uri, *text);
         nlohmann::json arr   = nlohmann::json::array();
         for (auto &item : items)
             arr.push_back(item.Encode());
@@ -758,10 +783,10 @@ public:
     auto TypeHierarchySubtypes(const nlohmann::json &params) -> nlohmann::json {
         lsp::TypeHierarchySubtypesParams input;
         input.Decode(params);
-        const auto *doc = document_->Get(input.item.uri);
-        if (!doc)
+        auto text = FindDocumentText(input.item.uri);
+        if (!text)
             return nlohmann::json::array();
-        auto           items = language_->TypeHierarchySubtypes(input.item, input.item.uri, doc->text);
+        auto           items = language_->TypeHierarchySubtypes(input.item, input.item.uri, *text);
         nlohmann::json arr   = nlohmann::json::array();
         for (auto &item : items)
             arr.push_back(item.Encode());
@@ -845,6 +870,12 @@ public:
                 auto text = std::move(it->second);
                 workspaceFiles_.erase(it);
                 workspaceFiles_[f.newUri] = std::move(text);
+                if (auto mit = workspaceFileMeta_.find(f.oldUri); mit != workspaceFileMeta_.end()) {
+                    workspaceFileMeta_[f.newUri] = mit->second;
+                    workspaceFileMeta_.erase(mit);
+                } else if (const auto path = infra::common::FileUriToPath(f.newUri)) {
+                    UpdateWorkspaceFileMeta(f.newUri, *path);
+                }
             } else if (IsInWorkspace(f.newUri)) {
                 RefreshDiskFile(f.newUri);
             }
@@ -858,7 +889,7 @@ public:
         input.Decode(params);
         for (const auto &f : input.files) {
             document_->Erase(f.uri);
-            workspaceFiles_.erase(f.uri);
+            EraseWorkspaceFile(f.uri);
             EraseDocumentCaches(f.uri);
         }
         return nlohmann::json::object();
@@ -869,7 +900,7 @@ public:
         lsp::CreateFilesParams input;
         input.Decode(params);
         for (const auto &f : input.files) {
-            diagnosticCache_.erase(f.uri);
+            EraseDocumentCaches(f.uri);
             if (IsInWorkspace(f.uri))
                 RefreshDiskFile(f.uri);
         }
@@ -887,15 +918,22 @@ public:
         lsp::DeleteFilesParams input;
         input.Decode(params);
         std::set<std::string> deletedPaths;
+        std::set<std::string> deletedDirs;
         for (const auto &f : input.files) {
-            if (auto path = infra::common::FileUriToPath(f.uri))
-                deletedPaths.insert(path->lexically_normal().generic_string());
+            if (auto path = infra::common::FileUriToPath(f.uri)) {
+                const auto      norm = path->lexically_normal();
+                std::error_code ec;
+                if (std::filesystem::is_directory(norm, ec) && !ec)
+                    deletedDirs.insert(norm.generic_string());
+                else
+                    deletedPaths.insert(norm.generic_string());
+            }
         }
-        if (deletedPaths.empty())
+        if (deletedPaths.empty() && deletedDirs.empty())
             return nullptr;
         lsp::WorkspaceEdit edit;
         for (const auto &wd : CollectWorkspaceDocuments()) {
-            auto edits = language_->RemoveFileLinks(wd.uri, deletedPaths, wd.text);
+            auto edits = language_->RemoveFileLinks(wd.uri, deletedPaths, wd.text, deletedDirs);
             if (!edits.empty())
                 edit.changes[wd.uri] = std::move(edits);
         }
@@ -909,9 +947,9 @@ public:
         lsp::DidChangeWatchedFilesParams input;
         input.Decode(params);
         for (const auto &change : input.changes) {
-            diagnosticCache_.erase(change.uri);
+            EraseDocumentCaches(change.uri);
             if (change.type == static_cast<int>(lsp::FileChangeType::Deleted)) {
-                workspaceFiles_.erase(change.uri);
+                EraseWorkspaceFile(change.uri);
                 continue;
             }
             if (IsInWorkspace(change.uri))
@@ -931,16 +969,29 @@ public:
                                                        return f.uri == removed.uri;
                                                    }),
                                     workspaceFolders_.end());
+            // 只清除被移除文件夹下的缓存文件，保留其他文件夹已扫描的内容
+            if (const auto root = infra::common::FileUriToPath(removed.uri)) {
+                for (auto it = workspaceFiles_.begin(); it != workspaceFiles_.end();) {
+                    const auto path = infra::common::FileUriToPath(it->first);
+                    if (path && IsPathUnderRoot(*path, *root)) {
+                        workspaceFileMeta_.erase(it->first);
+                        it = workspaceFiles_.erase(it);
+                    } else
+                        ++it;
+                }
+            }
         }
         for (const auto &added : input.event.added) {
             const bool exists
                 = std::any_of(workspaceFolders_.begin(), workspaceFolders_.end(), [&](const lsp::WorkspaceFolder &f) {
                       return f.uri == added.uri;
                   });
-            if (!exists)
+            if (!exists) {
                 workspaceFolders_.push_back(added);
+                // 只扫描新增的文件夹，避免重读其他未变化目录
+                ScanWorkspaceFolder(added);
+            }
         }
-        RefreshWorkspaceIndex();
         diagnosticCache_.clear();
         return nlohmann::json::object();
     }
@@ -1043,6 +1094,7 @@ private:
     bool                                        clientHierarchicalSymbols_{true};
     bool                                        clientCompletionSnippetSupport_{true};
     bool                                        clientCodeActionLiteralSupport_{true};
+    bool                                        clientWorkspaceSymbolResolveLocation_{false};
     std::string                                 clientHoverMarkupKind_{"markdown"};
 
     // 将 LSP snippet 语法降级为纯文本（供不支持 snippet 的客户端使用）：
@@ -1130,29 +1182,72 @@ private:
     std::vector<lsp::WorkspaceFolder>            workspaceFolders_;
     std::unordered_map<std::string, std::string> workspaceFiles_;
 
+    struct WorkspaceFileMeta {
+        std::filesystem::file_time_type writeTime{};
+        std::uintmax_t                  size{0};
+    };
+
+    std::unordered_map<std::string, WorkspaceFileMeta> workspaceFileMeta_;
+
+    void EraseWorkspaceFile(const std::string &uri) {
+        workspaceFiles_.erase(uri);
+        workspaceFileMeta_.erase(uri);
+    }
+
+    void UpdateWorkspaceFileMeta(const std::string &uri, const std::filesystem::path &path) {
+        std::error_code ec;
+        const auto      writeTime = std::filesystem::last_write_time(path, ec);
+        if (ec) {
+            workspaceFileMeta_.erase(uri);
+            return;
+        }
+        const auto size = std::filesystem::file_size(path, ec);
+        if (ec) {
+            workspaceFileMeta_.erase(uri);
+            return;
+        }
+        workspaceFileMeta_[uri] = WorkspaceFileMeta{writeTime, size};
+    }
+
+    auto IsWorkspaceFileUnchanged(const std::string &uri, const std::filesystem::path &path) const -> bool {
+        if (!workspaceFiles_.contains(uri))
+            return false;
+        const auto metaIt = workspaceFileMeta_.find(uri);
+        if (metaIt == workspaceFileMeta_.end())
+            return false;
+        std::error_code ec;
+        const auto      writeTime = std::filesystem::last_write_time(path, ec);
+        if (ec || metaIt->second.writeTime != writeTime)
+            return false;
+        const auto size = std::filesystem::file_size(path, ec);
+        return !ec && metaIt->second.size == size;
+    }
+
     static auto IsDotFile(const std::filesystem::path &path) -> bool {
         const auto ext = path.extension().string();
         return ext == ".dot" || ext == ".gv";
+    }
+
+    static auto IsPathUnderRoot(const std::filesystem::path &path, const std::filesystem::path &root) -> bool {
+        const auto str     = path.lexically_normal().generic_string();
+        auto       rootStr = root.lexically_normal().generic_string();
+        while (rootStr.size() > 1 && rootStr.back() == '/')
+            rootStr.pop_back();
+        if (rootStr.empty())
+            return false;
+        if (str == rootStr)
+            return true;
+        return str.size() > rootStr.size() && str.compare(0, rootStr.size(), rootStr) == 0
+            && (rootStr.back() == '/' || str[rootStr.size()] == '/');
     }
 
     auto IsInWorkspace(const std::string &uri) const -> bool {
         const auto path = infra::common::FileUriToPath(uri);
         if (!path)
             return false;
-        const auto str = path->lexically_normal().generic_string();
         for (const auto &folder : workspaceFolders_) {
             const auto root = infra::common::FileUriToPath(folder.uri);
-            if (!root)
-                continue;
-            auto rootStr = root->lexically_normal().generic_string();
-            while (rootStr.size() > 1 && rootStr.back() == '/')
-                rootStr.pop_back();
-            if (rootStr.empty())
-                continue;
-            if (str == rootStr)
-                return true;
-            if (str.size() > rootStr.size() && str.compare(0, rootStr.size(), rootStr) == 0
-                && (rootStr.back() == '/' || str[rootStr.size()] == '/'))
+            if (root && IsPathUnderRoot(*path, *root))
                 return true;
         }
         return false;
@@ -1165,56 +1260,105 @@ private:
         return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     }
 
-    void RefreshWorkspaceIndex() {
-        workspaceFiles_.clear();
-        for (const auto &folder : workspaceFolders_) {
-            const auto root = infra::common::FileUriToPath(folder.uri);
-            if (!root)
+    void ScanWorkspaceFolder(const lsp::WorkspaceFolder &folder) {
+        const auto root = infra::common::FileUriToPath(folder.uri);
+        if (!root)
+            return;
+        std::error_code ec;
+        if (!std::filesystem::is_directory(*root, ec) || ec)
+            return;
+        std::filesystem::recursive_directory_iterator it(*root,
+                                                         std::filesystem::directory_options::skip_permission_denied,
+                                                         ec);
+        std::filesystem::recursive_directory_iterator end;
+        if (ec)
+            return;
+        std::set<std::string> seen;
+        for (; it != end; it.increment(ec)) {
+            if (ec) {
+                ec.clear();
                 continue;
-            std::error_code ec;
-            if (!std::filesystem::is_directory(*root, ec) || ec)
+            }
+            std::error_code fileEc;
+            if (!it->is_regular_file(fileEc) || fileEc)
                 continue;
-            std::filesystem::recursive_directory_iterator it(*root,
-                                                             std::filesystem::directory_options::skip_permission_denied,
-                                                             ec);
-            std::filesystem::recursive_directory_iterator end;
-            if (ec)
+            if (!IsDotFile(it->path()))
                 continue;
-            for (; it != end; it.increment(ec)) {
-                if (ec) {
-                    ec.clear();
-                    continue;
-                }
-                std::error_code fileEc;
-                if (!it->is_regular_file(fileEc) || fileEc)
-                    continue;
-                if (!IsDotFile(it->path()))
-                    continue;
-                auto text = ReadFileText(it->path());
-                if (!text)
-                    continue;
-                workspaceFiles_[infra::common::PathToFileUri(it->path().lexically_normal())] = std::move(*text);
+            const auto path = it->path().lexically_normal();
+            const auto uri  = infra::common::PathToFileUri(path);
+            seen.insert(uri);
+            if (IsWorkspaceFileUnchanged(uri, path))
+                continue;
+            auto text = ReadFileText(path);
+            if (!text) {
+                EraseWorkspaceFile(uri);
+                continue;
+            }
+            workspaceFiles_[uri] = std::move(*text);
+            UpdateWorkspaceFileMeta(uri, path);
+        }
+        // 清理该文件夹下已不存在的缓存文件
+        for (auto it = workspaceFiles_.begin(); it != workspaceFiles_.end();) {
+            const auto path = infra::common::FileUriToPath(it->first);
+            if (path && IsPathUnderRoot(*path, *root) && !seen.contains(it->first)) {
+                workspaceFileMeta_.erase(it->first);
+                it = workspaceFiles_.erase(it);
+            } else {
+                ++it;
             }
         }
+    }
+
+    void RefreshWorkspaceIndex() {
+        // 移除不再属于任何工作区文件夹的缓存（文件夹集合可能已变化）
+        for (auto it = workspaceFiles_.begin(); it != workspaceFiles_.end();) {
+            bool keep = false;
+            if (const auto path = infra::common::FileUriToPath(it->first)) {
+                for (const auto &folder : workspaceFolders_) {
+                    if (const auto root = infra::common::FileUriToPath(folder.uri);
+                        root && IsPathUnderRoot(*path, *root)) {
+                        keep = true;
+                        break;
+                    }
+                }
+            }
+            if (!keep) {
+                workspaceFileMeta_.erase(it->first);
+                it = workspaceFiles_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (const auto &folder : workspaceFolders_)
+            ScanWorkspaceFolder(folder);
     }
 
     void RefreshDiskFile(const std::string &uri) {
         const auto path = infra::common::FileUriToPath(uri);
         if (!path) {
-            workspaceFiles_.erase(uri);
+            EraseWorkspaceFile(uri);
             return;
         }
         std::error_code ec;
         if (!std::filesystem::is_regular_file(*path, ec) || ec || !IsDotFile(*path)) {
-            workspaceFiles_.erase(uri);
+            EraseWorkspaceFile(uri);
             return;
         }
         auto text = ReadFileText(*path);
         if (!text) {
-            workspaceFiles_.erase(uri);
+            EraseWorkspaceFile(uri);
             return;
         }
         workspaceFiles_[uri] = std::move(*text);
+        UpdateWorkspaceFileMeta(uri, *path);
+    }
+
+    auto FindDocumentText(const std::string &uri) const -> std::optional<std::string> {
+        if (const auto *doc = document_->Get(uri))
+            return doc->text;
+        if (const auto it = workspaceFiles_.find(uri); it != workspaceFiles_.end())
+            return it->second;
+        return std::nullopt;
     }
 
     auto CollectWorkspaceDocuments() const -> std::vector<WorkspaceDocument> {
@@ -1259,23 +1403,31 @@ private:
 
     // 递归将 DocumentSymbol 层次展平为 SymbolInformation（供 workspace/symbol 与
     // 不支持 hierarchicalDocumentSymbolSupport 的客户端使用）
+    // lazyLocation=true 时仅返回 location.uri，并在 data.range 中保存完整范围，
+    // 由 workspaceSymbol/resolve 按需补全（对应 workspace.symbol.resolveSupport）。
     static void flattenSymbols(const std::vector<lsp::DocumentSymbol> &syms,
                                const std::string                      &uri,
                                const std::string                      &query,
                                nlohmann::json                         &out,
-                               const std::string                      &container = {}) {
+                               const std::string                      &container    = {},
+                               bool                                    lazyLocation = false) {
         for (auto sym : syms) {  // 按值拷贝以调用非 const Encode()
             bool match = query.empty() || sym.name.find(query) != std::string::npos;
             if (match) {
                 nlohmann::json info;
-                info["name"]     = sym.name;
-                info["kind"]     = static_cast<int>(sym.kind);
-                info["location"] = nlohmann::json{{"uri", uri}, {"range", sym.range.Encode()}};
+                info["name"] = sym.name;
+                info["kind"] = static_cast<int>(sym.kind);
+                if (lazyLocation) {
+                    info["location"] = nlohmann::json{{"uri", uri}};
+                    info["data"]     = nlohmann::json{{"range", sym.range.Encode()}};
+                } else {
+                    info["location"] = nlohmann::json{{"uri", uri}, {"range", sym.range.Encode()}};
+                }
                 if (!container.empty())
                     info["containerName"] = container;
                 out.push_back(std::move(info));
             }
-            flattenSymbols(sym.children, uri, query, out, sym.name);
+            flattenSymbols(sym.children, uri, query, out, sym.name, lazyLocation);
         }
     }
 };

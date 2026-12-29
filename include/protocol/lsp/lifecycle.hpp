@@ -437,6 +437,20 @@ struct ClientCapabilities : public Protocol {
                 workspaceFoldersSupport = ws["workspaceFolders"].template get<bool>();
             if (ws.contains("applyEdit") && ws["applyEdit"].is_boolean())
                 applyEditSupport = ws["applyEdit"].template get<bool>();
+            if (ws.contains("symbol") && ws["symbol"].is_object()) {
+                const auto &sym = ws["symbol"];
+                if (sym.contains("resolveSupport") && sym["resolveSupport"].is_object()) {
+                    const auto &rs = sym["resolveSupport"];
+                    if (rs.contains("properties") && rs["properties"].is_array()) {
+                        for (const auto &prop : rs["properties"]) {
+                            if (prop.is_string() && prop.template get<std::string>() == "location") {
+                                workspaceSymbolResolveLocationSupport = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             const auto wsFlag = [&](const char *key, bool &out) {
                 if (ws.contains(key) && ws[key].is_object() && ws[key].contains("refreshSupport")
                     && ws[key]["refreshSupport"].is_boolean())
@@ -468,6 +482,7 @@ struct ClientCapabilities : public Protocol {
     bool                     applyEditSupport{false};
     bool                     completionSnippetSupport{false};
     bool                     codeActionLiteralSupport{false};
+    bool                     workspaceSymbolResolveLocationSupport{false};
 };
 
 struct WorkspaceFolder : public Protocol {

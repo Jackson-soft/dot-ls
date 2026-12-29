@@ -1462,6 +1462,233 @@ TEST_CASE("workspace/willDeleteFiles removes image attributes referencing delete
         REQUIRE(e["newText"].template get<std::string>().empty());
 }
 
+TEST_CASE("client capabilities: decode workspace symbol resolveSupport", "[lsp][capability]") {
+    lsp::ClientCapabilities caps;
+    caps.Decode(nlohmann::json{
+        {"workspace", {{"symbol", {{"resolveSupport", {{"properties", nlohmann::json::array({"location"})}}}}}}}});
+    REQUIRE(caps.workspaceSymbolResolveLocationSupport);
+}
+
+TEST_CASE("workspace symbol: lazily resolves location when supported", "[workspace][symbol][lsp]") {
+    application::App app;
+    app.Initialize(nlohmann::json{
+        {"capabilities",
+         {{"workspace", {{"symbol", {{"resolveSupport", {{"properties", nlohmann::json::array({"location"})}}}}}}}}}});
+    app.DidOpen(nlohmann::json{{"textDocument",
+                                {{"uri", "file:///tmp/wsym.dot"},
+                                 {"languageId", "dot"},
+                                 {"version", 1},
+                                 {"text", "digraph G {\n  A\n  B\n}\n"}}}});
+    auto syms = app.WorkspaceSymbol(nlohmann::json{{"query", "A"}});
+    REQUIRE(syms.is_array());
+    REQUIRE_FALSE(syms.empty());
+    bool found = false;
+    for (const auto &s : syms) {
+        if (s["name"].template get<std::string>() != "A")
+            continue;
+        found = true;
+        REQUIRE_FALSE(s["location"].contains("range"));
+        REQUIRE(s["data"].contains("range"));
+        auto resolved = app.WorkspaceSymbolResolve(s);
+        REQUIRE(resolved["location"].contains("range"));
+    }
+    REQUIRE(found);
+}
+
+TEST_CASE("call hierarchy: incoming calls aggregate across workspace documents", "[callHierarchy][workspace]") {
+    application::App  app;
+    const std::string uriA = "file:///tmp/ch-a.dot";
+    const std::string uriB = "file:///tmp/ch-b.dot";
+    app.DidOpen(nlohmann::json{
+        {"textDocument", {{"uri", uriA}, {"languageId", "dot"}, {"version", 1}, {"text", "digraph A { A -> B }"}}}});
+    app.DidOpen(nlohmann::json{
+        {"textDocument", {{"uri", uriB}, {"languageId", "dot"}, {"version", 1}, {"text", "digraph B { C -> B }"}}}});
+    auto prepared = app.PrepareCallHierarchy(
+        nlohmann::json{{"textDocument", {{"uri", uriA}}}, {"position", {{"line", 0}, {"character", 17}}}});
+    REQUIRE(prepared.is_array());
+    REQUIRE_FALSE(prepared.empty());
+    auto incoming = app.CallHierarchyIncomingCalls(nlohmann::json{{"item", prepared[0]}});
+    REQUIRE(incoming.is_array());
+    REQUIRE(incoming.size() == 2);
+    std::set<std::string> callers;
+    for (const auto &c : incoming)
+        callers.insert(c["from"]["name"].template get<std::string>());
+    REQUIRE(callers.contains("A"));
+    REQUIRE(callers.contains("C"));
+}
+
+TEST_CASE("workspace: rootPath fallback indexes files", "[workspace][index]") {
+    namespace fs        = std::filesystem;
+    const auto      dir = fs::temp_directory_path() / "dot-ls-test-rootpath";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+    {
+        std::ofstream out(dir / "root.dot");
+        out << "digraph R {\n  ROOT_NODE\n}\n";
+    }
+    application::App app;
+    app.Initialize(nlohmann::json{{"capabilities", nlohmann::json::object()}, {"rootPath", dir.string()}});
+    bool found = false;
+    for (const auto &s : app.WorkspaceSymbol(nlohmann::json{{"query", "ROOT_NODE"}})) {
+        if (s["name"].template get<std::string>() == "ROOT_NODE")
+            found = true;
+    }
+    REQUIRE(found);
+    fs::remove_all(dir, ec);
+}
+
+TEST_CASE("call hierarchy: outgoing calls aggregate across workspace documents", "[callHierarchy][workspace]") {
+    application::App  app;
+    const std::string uriA = "file:///tmp/cho-a.dot";
+    const std::string uriB = "file:///tmp/cho-b.dot";
+    app.DidOpen(nlohmann::json{
+        {"textDocument", {{"uri", uriA}, {"languageId", "dot"}, {"version", 1}, {"text", "digraph A { A -> B }"}}}});
+    app.DidOpen(nlohmann::json{
+        {"textDocument", {{"uri", uriB}, {"languageId", "dot"}, {"version", 1}, {"text", "digraph B { B -> C }"}}}});
+    auto prepared = app.PrepareCallHierarchy(
+        nlohmann::json{{"textDocument", {{"uri", uriA}}}, {"position", {{"line", 0}, {"character", 17}}}});
+    REQUIRE(prepared.is_array());
+    REQUIRE_FALSE(prepared.empty());
+    auto outgoing = app.CallHierarchyOutgoingCalls(nlohmann::json{{"item", prepared[0]}});
+    REQUIRE(outgoing.is_array());
+    REQUIRE(outgoing.size() == 1);
+    REQUIRE(outgoing[0]["to"]["name"].template get<std::string>() == "C");
+}
+
+TEST_CASE("workspace: incremental folder updates preserve other folders", "[workspace][folders]") {
+    namespace fs         = std::filesystem;
+    const auto      dir1 = fs::temp_directory_path() / "dot-ls-test-folders-1";
+    const auto      dir2 = fs::temp_directory_path() / "dot-ls-test-folders-2";
+    std::error_code ec;
+    fs::remove_all(dir1, ec);
+    fs::remove_all(dir2, ec);
+    fs::create_directories(dir1, ec);
+    fs::create_directories(dir2, ec);
+    {
+        std::ofstream out(dir1 / "one.dot");
+        out << "digraph One {\n  ONE_NODE\n}\n";
+    }
+    {
+        std::ofstream out(dir2 / "two.dot");
+        out << "digraph Two {\n  TWO_NODE\n}\n";
+    }
+    const std::string uri1 = infra::common::PathToFileUri(dir1);
+    const std::string uri2 = infra::common::PathToFileUri(dir2);
+    application::App  app;
+    app.Initialize(nlohmann::json{{"capabilities", nlohmann::json::object()},
+                                  {"workspaceFolders", nlohmann::json::array({{{"uri", uri1}, {"name", "one"}}})}});
+    auto hasName = [&](const std::string &name) {
+        for (const auto &s : app.WorkspaceSymbol(nlohmann::json{{"query", name}}))
+            if (s["name"].template get<std::string>() == name)
+                return true;
+        return false;
+    };
+    REQUIRE(hasName("ONE_NODE"));
+    REQUIRE_FALSE(hasName("TWO_NODE"));
+
+    app.DidChangeWorkspaceFolders(nlohmann::json{{"event",
+                                                  {{"added", nlohmann::json::array({{{"uri", uri2}, {"name", "two"}}})},
+                                                   {"removed", nlohmann::json::array()}}}});
+    REQUIRE(hasName("ONE_NODE"));
+    REQUIRE(hasName("TWO_NODE"));
+
+    app.DidChangeWorkspaceFolders(
+        nlohmann::json{{"event",
+                        {{"added", nlohmann::json::array()},
+                         {"removed", nlohmann::json::array({{{"uri", uri1}, {"name", "one"}}})}}}});
+    REQUIRE_FALSE(hasName("ONE_NODE"));
+    REQUIRE(hasName("TWO_NODE"));
+
+    fs::remove_all(dir1, ec);
+    fs::remove_all(dir2, ec);
+}
+
+TEST_CASE("completion item: encodes textEditText and insertTextMode", "[completion]") {
+    lsp::CompletionItem item;
+    item.label          = "label";
+    item.textEditText   = "tt";
+    item.insertTextMode = lsp::InsertTextMode::adjustIndentation;
+    auto j              = item.Encode();
+    REQUIRE(j["textEditText"].template get<std::string>() == "tt");
+    REQUIRE(j["insertTextMode"].template get<int>() == static_cast<int>(lsp::InsertTextMode::adjustIndentation));
+}
+
+TEST_CASE("completion list: encodes itemDefaults", "[completion]") {
+    lsp::CompletionList list;
+    lsp::ItemDefault    def;
+    def.commitCharacters     = {";"};
+    def.editRange.start.line = 0;
+    def.editRange.end.line   = 1;
+    def.insertTextFormat     = lsp::InsertTextFormat::PlainText;
+    def.insertTextMode       = lsp::InsertTextMode::asIs;
+    list.itemDefaults        = def;
+    list.items.emplace_back();
+    list.items.back().label = "x";
+    auto j                  = list.Encode();
+    REQUIRE(j.contains("itemDefaults"));
+    REQUIRE(j["itemDefaults"]["commitCharacters"].size() == 1);
+    REQUIRE(j["itemDefaults"]["editRange"].is_object());
+    REQUIRE(j["itemDefaults"]["insertTextFormat"].template get<int>()
+            == static_cast<int>(lsp::InsertTextFormat::PlainText));
+}
+
+TEST_CASE("workspace/willDeleteFiles removes image links under deleted directory", "[workspace][deleteFiles]") {
+    namespace fs        = std::filesystem;
+    const auto      dir = fs::temp_directory_path() / "dot-ls-test-delete-dir";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir / "img", ec);
+    {
+        std::ofstream out(dir / "img" / "pic.png");
+        out << "x";
+    }
+    const std::string docUri    = infra::common::PathToFileUri((dir / "a.dot").lexically_normal());
+    const std::string imgDirUri = infra::common::PathToFileUri((dir / "img").lexically_normal());
+    application::App  app;
+    app.DidOpen(nlohmann::json{{"textDocument",
+                                {{"uri", docUri},
+                                 {"languageId", "dot"},
+                                 {"version", 1},
+                                 {"text", "digraph G {\n  A [image=\"img/pic.png\"]\n}\n"}}}});
+    auto edit = app.WillDeleteFiles(nlohmann::json{{"files", nlohmann::json::array({{{"uri", imgDirUri}}})}});
+    REQUIRE(edit.is_object());
+    REQUIRE(edit["changes"].contains(docUri));
+    REQUIRE(edit["changes"][docUri].size() == 1);
+    fs::remove_all(dir, ec);
+}
+
+TEST_CASE("workspace: refresh detects changed file content", "[workspace][index]") {
+    namespace fs        = std::filesystem;
+    const auto      dir = fs::temp_directory_path() / "dot-ls-test-refresh-cache";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+    {
+        std::ofstream out(dir / "cache.dot");
+        out << "digraph C {\n  OLD_NODE\n}\n";
+    }
+    const std::string dirUri = infra::common::PathToFileUri(dir);
+    application::App  app;
+    app.Initialize(nlohmann::json{{"capabilities", nlohmann::json::object()},
+                                  {"workspaceFolders", nlohmann::json::array({{{"uri", dirUri}, {"name", "ws"}}})}});
+    auto hasName = [&](const std::string &name) {
+        for (const auto &s : app.WorkspaceSymbol(nlohmann::json{{"query", name}}))
+            if (s["name"].template get<std::string>() == name)
+                return true;
+        return false;
+    };
+    REQUIRE(hasName("OLD_NODE"));
+    {
+        std::ofstream out(dir / "cache.dot", std::ios::trunc);
+        out << "digraph C {\n  NEW_NODE_LONGER\n}\n";
+    }
+    app.SetWorkspaceFolders(nlohmann::json::array({{{"uri", dirUri}, {"name", "ws"}}}));
+    REQUIRE_FALSE(hasName("OLD_NODE"));
+    REQUIRE(hasName("NEW_NODE_LONGER"));
+    fs::remove_all(dir, ec);
+}
+
 TEST_CASE("cancel registry: marks current and pending requests", "[cancel]") {
     infra::common::BeginRequest("i:1");
     REQUIRE_FALSE(infra::common::IsCanceled());

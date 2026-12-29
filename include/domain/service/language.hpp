@@ -156,8 +156,10 @@ public:
     }
 
     // ── LSP 3.16: workspace/willDeleteFiles —— 移除指向被删文件的 image 属性 ──
-    auto RemoveFileLinks(const std::string &docUri, const std::set<std::string> &deletedPaths, const std::string &text)
-        -> std::vector<lsp::TextEdit> {
+    auto RemoveFileLinks(const std::string           &docUri,
+                         const std::set<std::string> &deletedPaths,
+                         const std::string           &text,
+                         const std::set<std::string> &deletedDirs = {}) -> std::vector<lsp::TextEdit> {
         const auto docPath = infra::common::FileUriToPath(docUri);
         if (!docPath)
             return {};
@@ -172,7 +174,22 @@ public:
             const std::filesystem::path valuePath(e.value);
             const std::filesystem::path resolved
                 = (valuePath.is_absolute() ? valuePath : (docDir / valuePath)).lexically_normal();
-            if (!deletedPaths.contains(resolved.generic_string()))
+            const auto resolvedStr = resolved.generic_string();
+            bool       matched     = deletedPaths.contains(resolvedStr);
+            if (!matched) {
+                for (const auto &dir : deletedDirs) {
+                    if (resolvedStr == dir) {
+                        matched = true;
+                        break;
+                    }
+                    if (resolvedStr.size() > dir.size() && resolvedStr.compare(0, dir.size(), dir) == 0
+                        && (dir == "/" || dir.back() == '/' || resolvedStr[dir.size()] == '/')) {
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if (!matched)
                 continue;
             auto              endLine = e.attrEndLine;
             auto              endChar = e.attrEndChar;

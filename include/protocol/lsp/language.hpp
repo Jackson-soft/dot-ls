@@ -29,10 +29,26 @@ struct CompletionParams : public TextDocumentPositionParams, WorkDoneProgressPar
 };
 
 struct ItemDefault : public Protocol {
+    auto Encode() -> nlohmann::json override {
+        nlohmann::json j = nlohmann::json::object();
+        if (!commitCharacters.empty())
+            j["commitCharacters"] = commitCharacters;
+        j["editRange"]        = editRange.Encode();
+        j["insertTextFormat"] = static_cast<int>(insertTextFormat);
+        j["insertTextMode"]   = static_cast<int>(insertTextMode);
+        if (data.has_value()) {
+            if (const auto *v = std::any_cast<nlohmann::json>(&*data))
+                j["data"] = *v;
+            else if (const auto *v = std::any_cast<std::string>(&*data))
+                j["data"] = *v;
+        }
+        return j;
+    }
+
     std::vector<std::string> commitCharacters;
     Range                    editRange;
-    InsertTextFormat         insertTextFormat;
-    InsertTextMode           insertTextMode;
+    InsertTextFormat         insertTextFormat{InsertTextFormat::PlainText};
+    InsertTextMode           insertTextMode{InsertTextMode::asIs};
     std::optional<std::any>  data;
 };
 
@@ -40,7 +56,9 @@ struct CompletionList : public Protocol {
     auto Encode() -> nlohmann::json override {
         auto output            = nlohmann::json::object();
         output["isIncomplete"] = isIncomplete;
-        auto arr               = nlohmann::json::array();
+        if (itemDefaults.has_value())
+            output["itemDefaults"] = itemDefaults->Encode();
+        auto arr = nlohmann::json::array();
         for (auto &item : items) {
             arr.push_back(item.Encode());
         }

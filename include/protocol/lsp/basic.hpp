@@ -375,6 +375,10 @@ struct CompletionItem : public Protocol {
             output["insertText"]       = insertText;
             output["insertTextFormat"] = static_cast<int>(insertTextFormat);
         }
+        if (insertTextMode != InsertTextMode::asIs)
+            output["insertTextMode"] = static_cast<int>(insertTextMode);
+        if (textEditText.has_value())
+            output["textEditText"] = *textEditText;
         if (!textEdit.newText.empty())
             output["textEdit"] = textEdit.Encode();
         if (!additionalTextEdits.empty()) {
