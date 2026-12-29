@@ -550,13 +550,16 @@ public:
         auto raw    = ts_.SemanticTokens(tree, text);
         auto tokens = decodeTokens(raw);
 
-        auto           startLine  = static_cast<uint32_t>(range.start.line);
-        auto           endLine    = static_cast<uint32_t>(range.end.line);
-        const uint32_t endByteCol = toByteCol(text, endLine, static_cast<uint32_t>(range.end.character));
+        auto           startLine    = static_cast<uint32_t>(range.start.line);
+        auto           endLine      = static_cast<uint32_t>(range.end.line);
+        const uint32_t startByteCol = toByteCol(text, startLine, static_cast<uint32_t>(range.start.character));
+        const uint32_t endByteCol   = toByteCol(text, endLine, static_cast<uint32_t>(range.end.character));
 
         std::vector<RawTok> filtered;
         for (const auto &tok : tokens) {
             if (tok.line < startLine || tok.line > endLine)
+                continue;
+            if (tok.line == startLine && tok.col + tok.len <= startByteCol)
                 continue;
             if (tok.line == endLine && tok.col >= endByteCol)
                 continue;

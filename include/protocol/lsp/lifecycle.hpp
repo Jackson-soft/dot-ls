@@ -235,10 +235,16 @@ struct ServerCapabilities : public Protocol {
         if (documentFormattingProvider)
             json["documentFormattingProvider"] = true;
         if (documentRangeFormattingProvider) {
-            if (documentRangeFormattingRangesSupport)
-                json["documentRangeFormattingProvider"] = nlohmann::json{{"rangesSupport", true}};
-            else
+            if (documentRangeFormattingRangesSupport || documentRangeFormattingWorkDoneProgress) {
+                nlohmann::json opts = nlohmann::json::object();
+                if (documentRangeFormattingRangesSupport)
+                    opts["rangesSupport"] = true;
+                if (documentRangeFormattingWorkDoneProgress)
+                    opts["workDoneProgress"] = true;
+                json["documentRangeFormattingProvider"] = std::move(opts);
+            } else {
                 json["documentRangeFormattingProvider"] = true;
+            }
         }
         if (documentSymbolProvider)
             json["documentSymbolProvider"] = true;
@@ -266,8 +272,12 @@ struct ServerCapabilities : public Protocol {
         if (workspaceSymbolProvider)
             json["workspaceSymbolProvider"] = nlohmann::json{{"resolveSupport", {{"properties", {"location"}}}}};
 
-        if (inlineCompletionProvider)
-            json["inlineCompletionProvider"] = true;
+        if (inlineCompletionProvider) {
+            if (inlineCompletionWorkDoneProgress)
+                json["inlineCompletionProvider"] = nlohmann::json{{"workDoneProgress", true}};
+            else
+                json["inlineCompletionProvider"] = true;
+        }
 
         if (codeLensProvider)
             json["codeLensProvider"] = nlohmann::json{{"resolveProvider", codeLensResolveProvider}};
@@ -340,14 +350,15 @@ struct ServerCapabilities : public Protocol {
     bool                            codeActionProvider        = false;
     bool                            codeActionResolveProvider = false;
     std::vector<std::string>        codeActionKinds;
-    bool                            codeLensProvider                     = false;
-    bool                            codeLensResolveProvider              = false;
-    bool                            documentLinkProvider                 = false;
-    bool                            documentLinkResolveProvider          = false;
-    bool                            colorProvider                        = false;
-    bool                            documentFormattingProvider           = false;
-    bool                            documentRangeFormattingProvider      = false;
-    bool                            documentRangeFormattingRangesSupport = false;
+    bool                            codeLensProvider                        = false;
+    bool                            codeLensResolveProvider                 = false;
+    bool                            documentLinkProvider                    = false;
+    bool                            documentLinkResolveProvider             = false;
+    bool                            colorProvider                           = false;
+    bool                            documentFormattingProvider              = false;
+    bool                            documentRangeFormattingProvider         = false;
+    bool                            documentRangeFormattingRangesSupport    = false;
+    bool                            documentRangeFormattingWorkDoneProgress = false;
     DocumentOnTypeFormattingOptions documentOnTypeFormattingProvider;
     bool                            renameProvider        = false;
     bool                            renamePrepareProvider = false;
@@ -363,8 +374,9 @@ struct ServerCapabilities : public Protocol {
     bool                            inlayHintProvider        = false;
     bool                            inlayHintResolveProvider = false;
     DiagnosticOptions               diagnosticProvider;
-    bool                            workspaceSymbolProvider  = false;
-    bool                            inlineCompletionProvider = false;
+    bool                            workspaceSymbolProvider          = false;
+    bool                            inlineCompletionProvider         = false;
+    bool                            inlineCompletionWorkDoneProgress = false;
     Workspace                       workspace;
     TextDocumentContentOptions      textDocumentContent;
     std::any                        experimental;
@@ -422,6 +434,17 @@ struct ClientCapabilities : public Protocol {
                 if (ca.contains("codeActionLiteralSupport") && ca["codeActionLiteralSupport"].is_object())
                     codeActionLiteralSupport = true;
             }
+            if (td.contains("inlineCompletion")
+                && (td["inlineCompletion"].is_object() || td["inlineCompletion"].is_boolean())) {
+                if (td["inlineCompletion"].is_boolean()) {
+                    inlineCompletionSupport = td["inlineCompletion"].template get<bool>();
+                } else {
+                    inlineCompletionSupport = true;
+                    const auto &ic          = td["inlineCompletion"];
+                    if (ic.contains("dynamicRegistration") && ic["dynamicRegistration"].is_boolean())
+                        inlineCompletionDynamicRegistration = ic["dynamicRegistration"].template get<bool>();
+                }
+            }
         }
         // workspace.didChangeWatchedFiles.dynamicRegistration
         if (json.contains("workspace") && json["workspace"].is_object()) {
@@ -437,6 +460,17 @@ struct ClientCapabilities : public Protocol {
                 workspaceFoldersSupport = ws["workspaceFolders"].template get<bool>();
             if (ws.contains("applyEdit") && ws["applyEdit"].is_boolean())
                 applyEditSupport = ws["applyEdit"].template get<bool>();
+            if (ws.contains("textDocumentContent")
+                && (ws["textDocumentContent"].is_object() || ws["textDocumentContent"].is_boolean())) {
+                if (ws["textDocumentContent"].is_boolean()) {
+                    textDocumentContentSupport = ws["textDocumentContent"].template get<bool>();
+                } else {
+                    textDocumentContentSupport = true;
+                    const auto &tdc            = ws["textDocumentContent"];
+                    if (tdc.contains("dynamicRegistration") && tdc["dynamicRegistration"].is_boolean())
+                        textDocumentContentDynamicRegistration = tdc["dynamicRegistration"].template get<bool>();
+                }
+            }
             if (ws.contains("symbol") && ws["symbol"].is_object()) {
                 const auto &sym = ws["symbol"];
                 if (sym.contains("resolveSupport") && sym["resolveSupport"].is_object()) {
@@ -483,12 +517,18 @@ struct ClientCapabilities : public Protocol {
     bool                     completionSnippetSupport{false};
     bool                     codeActionLiteralSupport{false};
     bool                     workspaceSymbolResolveLocationSupport{false};
+    bool                     inlineCompletionSupport{false};
+    bool                     inlineCompletionDynamicRegistration{false};
+    bool                     textDocumentContentSupport{false};
+    bool                     textDocumentContentDynamicRegistration{false};
 };
 
 struct WorkspaceFolder : public Protocol {
     void Decode(const nlohmann::json &json) override {
-        uri  = json["uri"].template get<std::string>();
-        name = json["name"].template get<std::string>();
+        if (json.contains("uri") && json["uri"].is_string())
+            uri = json["uri"].template get<std::string>();
+        if (json.contains("name") && json["name"].is_string())
+            name = json["name"].template get<std::string>();
     }
 
     auto Encode() -> nlohmann::json override {
@@ -507,8 +547,10 @@ struct BaseInfo : public Protocol {
     BaseInfo(std::string_view name = "", std::string_view version = "") : name(name), version(version) {}
 
     void Decode(const nlohmann::json &json) override {
-        name    = json["name"].template get<std::string>();
-        version = json["version"].template get<std::string>();
+        if (json.contains("name") && json["name"].is_string())
+            name = json["name"].template get<std::string>();
+        if (json.contains("version") && json["version"].is_string())
+            version = json["version"].template get<std::string>();
     }
 
     auto Encode() -> nlohmann::json override {

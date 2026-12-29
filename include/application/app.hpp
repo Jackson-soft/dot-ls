@@ -12,25 +12,43 @@
 #include "protocol/lsp/workspace.hpp"
 
 #include <algorithm>
+#include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <set>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
 namespace application {
 class App : public std::enable_shared_from_this<application::App> {
 public:
-    App()  = default;
-    ~App() = default;
+    App() {
+        workspaceThread_ = std::thread([this] {
+            IndexWorker();
+        });
+    }
+
+    ~App() {
+        {
+            std::lock_guard lk(bgMutex_);
+            bgStop_    = true;
+            bgPending_ = false;
+        }
+        bgCv_.notify_all();
+        if (workspaceThread_.joinable())
+            workspaceThread_.join();
+    }
 
     auto Initialize(const nlohmann::json &params) -> nlohmann::json {
         auto input = lsp::InitializeParams();
@@ -46,24 +64,29 @@ public:
                 break;
             }
         }
-        workspaceFolders_.clear();
-        for (const auto &folder : input.workspaceFolders)
-            workspaceFolders_.push_back(folder);
-        if (workspaceFolders_.empty() && !input.rootUri.empty()) {
-            lsp::WorkspaceFolder folder;
-            folder.uri = input.rootUri;
-            workspaceFolders_.push_back(std::move(folder));
-        } else if (workspaceFolders_.empty() && !input.rootPath.empty()) {
-            // 兼容旧客户端：没有 workspaceFolders / rootUri 时退回 rootPath
-            std::error_code ec;
-            const auto      abs = std::filesystem::absolute(input.rootPath, ec);
-            if (!ec) {
+        WaitForWorkspaceIndexReady();
+        {
+            std::lock_guard lk(workspaceMutex_);
+            workspaceFolders_.clear();
+            for (const auto &folder : input.workspaceFolders)
+                workspaceFolders_.push_back(folder);
+            if (workspaceFolders_.empty() && !input.rootUri.empty()) {
                 lsp::WorkspaceFolder folder;
-                folder.uri = infra::common::PathToFileUri(abs.lexically_normal());
+                folder.uri = input.rootUri;
                 workspaceFolders_.push_back(std::move(folder));
+            } else if (workspaceFolders_.empty() && !input.rootPath.empty()) {
+                // 兼容旧客户端：没有 workspaceFolders / rootUri 时退回 rootPath
+                std::error_code ec;
+                const auto      abs = std::filesystem::absolute(input.rootPath, ec);
+                if (!ec) {
+                    lsp::WorkspaceFolder folder;
+                    folder.uri = infra::common::PathToFileUri(abs.lexically_normal());
+                    workspaceFolders_.push_back(std::move(folder));
+                }
             }
         }
-        RefreshWorkspaceIndex();
+        // 工作区文件索引进后台线程扫描，避免 initialize / 配置变更阻塞请求线程
+        RequestWorkspaceIndexRefresh();
         return lifecycle_->Initialize(input).Encode();
     }
 
@@ -84,11 +107,15 @@ public:
         input.Decode(params);
         auto result = document_->DidSave(input).Encode();
         diagnosticCache_.erase(input.textDocument.uri);
-        if (IsInWorkspace(input.textDocument.uri)) {
-            if (const auto *doc = document_->Get(input.textDocument.uri)) {
-                workspaceFiles_[input.textDocument.uri] = doc->text;
-                if (const auto path = infra::common::FileUriToPath(input.textDocument.uri))
-                    UpdateWorkspaceFileMeta(input.textDocument.uri, *path);
+        WaitForWorkspaceIndexReady();
+        {
+            std::lock_guard lk(workspaceMutex_);
+            if (IsInWorkspace(input.textDocument.uri)) {
+                if (const auto *doc = document_->Get(input.textDocument.uri)) {
+                    workspaceFiles_[input.textDocument.uri] = doc->text;
+                    if (const auto path = infra::common::FileUriToPath(input.textDocument.uri))
+                        UpdateWorkspaceFileMeta(input.textDocument.uri, *path);
+                }
             }
         }
         return result;
@@ -109,10 +136,14 @@ public:
         input.Decode(params);
         auto result = document_->DidClose(input).Encode();
         EraseDocumentCaches(input.textDocument.uri);
-        if (IsInWorkspace(input.textDocument.uri))
-            RefreshDiskFile(input.textDocument.uri);
-        else
-            EraseWorkspaceFile(input.textDocument.uri);
+        WaitForWorkspaceIndexReady();
+        {
+            std::lock_guard lk(workspaceMutex_);
+            if (IsInWorkspace(input.textDocument.uri))
+                RefreshDiskFile(input.textDocument.uri);
+            else
+                EraseWorkspaceFile(input.textDocument.uri);
+        }
         return result;
     }
 
@@ -649,19 +680,28 @@ public:
         input.Decode(params);
         if (input.uri.empty())
             return nullptr;
+        // 仅支持配置声明的 schemes: file / untitled
+        const auto colon = input.uri.find(':');
+        if (colon == std::string::npos)
+            return nullptr;
+        const auto scheme = input.uri.substr(0, colon);
+        if (scheme != "file" && scheme != "untitled")
+            return nullptr;
         if (const auto *doc = document_->Get(input.uri)) {
             lsp::TextDocumentContentResult result;
             result.text = doc->text;
             return result.Encode();
         }
-        // 未打开的文档：对 file:// URI 尝试从磁盘读取
-        if (auto path = infra::common::FileUriToPath(input.uri)) {
-            std::ifstream in(*path, std::ios::binary);
-            if (in) {
-                std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-                lsp::TextDocumentContentResult result;
-                result.text = std::move(text);
-                return result.Encode();
+        // 未打开的文档：对 file:// URI 尝试从磁盘读取（untitled 未打开时无内容）
+        if (scheme == "file") {
+            if (auto path = infra::common::FileUriToPath(input.uri)) {
+                std::ifstream in(*path, std::ios::binary);
+                if (in) {
+                    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                    lsp::TextDocumentContentResult result;
+                    result.text = std::move(text);
+                    return result.Encode();
+                }
             }
         }
         return nullptr;
@@ -742,8 +782,13 @@ public:
             auto outgoing = language_->CallHierarchyOutgoing(input.item, wd.uri, wd.text);
             if (!outgoing.is_array())
                 continue;
-            for (auto &entry : outgoing)
+            for (auto &entry : outgoing) {
+                // LSP: fromRanges 必须相对于调用方 item 所在文档；跨文档聚合时
+                // 使用原 item 的 selectionRange，保证坐标与 item.uri 一致。
+                if (wd.uri != input.item.uri && entry.is_object() && entry.contains("fromRanges"))
+                    entry["fromRanges"] = nlohmann::json::array({input.item.selectionRange.Encode()});
                 result.push_back(std::move(entry));
+            }
         }
         return result;
     }
@@ -863,6 +908,8 @@ public:
     auto DidRenameFiles(const nlohmann::json &params) -> nlohmann::json {
         lsp::RenameFilesParams input;
         input.Decode(params);
+        WaitForWorkspaceIndexReady();
+        std::lock_guard lk(workspaceMutex_);
         for (const auto &f : input.files) {
             document_->RenameUri(f.oldUri, f.newUri);
             RenameDocumentCaches(f.oldUri, f.newUri);
@@ -887,6 +934,8 @@ public:
     auto DidDeleteFiles(const nlohmann::json &params) -> nlohmann::json {
         lsp::DeleteFilesParams input;
         input.Decode(params);
+        WaitForWorkspaceIndexReady();
+        std::lock_guard lk(workspaceMutex_);
         for (const auto &f : input.files) {
             document_->Erase(f.uri);
             EraseWorkspaceFile(f.uri);
@@ -899,6 +948,8 @@ public:
     auto DidCreateFiles(const nlohmann::json &params) -> nlohmann::json {
         lsp::CreateFilesParams input;
         input.Decode(params);
+        WaitForWorkspaceIndexReady();
+        std::lock_guard lk(workspaceMutex_);
         for (const auto &f : input.files) {
             EraseDocumentCaches(f.uri);
             if (IsInWorkspace(f.uri))
@@ -946,6 +997,8 @@ public:
     auto DidChangeWatchedFiles(const nlohmann::json &params) -> nlohmann::json {
         lsp::DidChangeWatchedFilesParams input;
         input.Decode(params);
+        WaitForWorkspaceIndexReady();
+        std::lock_guard lk(workspaceMutex_);
         for (const auto &change : input.changes) {
             EraseDocumentCaches(change.uri);
             if (change.type == static_cast<int>(lsp::FileChangeType::Deleted)) {
@@ -962,6 +1015,8 @@ public:
     auto DidChangeWorkspaceFolders(const nlohmann::json &params) -> nlohmann::json {
         lsp::DidChangeWorkspaceFoldersParams input;
         input.Decode(params);
+        WaitForWorkspaceIndexReady();
+        std::lock_guard lk(workspaceMutex_);
         for (const auto &removed : input.event.removed) {
             workspaceFolders_.erase(std::remove_if(workspaceFolders_.begin(),
                                                    workspaceFolders_.end(),
@@ -1000,18 +1055,22 @@ public:
     auto SetWorkspaceFolders(const nlohmann::json &folders) -> nlohmann::json {
         if (!folders.is_array())
             return nlohmann::json::object();
-        workspaceFolders_.clear();
-        for (const auto &item : folders) {
-            if (!item.is_object() || !item.contains("uri") || !item["uri"].is_string())
-                continue;
-            lsp::WorkspaceFolder folder;
-            folder.uri = item["uri"].template get<std::string>();
-            if (item.contains("name") && item["name"].is_string())
-                folder.name = item["name"].template get<std::string>();
-            workspaceFolders_.push_back(std::move(folder));
+        WaitForWorkspaceIndexReady();
+        {
+            std::lock_guard lk(workspaceMutex_);
+            workspaceFolders_.clear();
+            for (const auto &item : folders) {
+                if (!item.is_object() || !item.contains("uri") || !item["uri"].is_string())
+                    continue;
+                lsp::WorkspaceFolder folder;
+                folder.uri = item["uri"].template get<std::string>();
+                if (item.contains("name") && item["name"].is_string())
+                    folder.name = item["name"].template get<std::string>();
+                workspaceFolders_.push_back(std::move(folder));
+            }
+            diagnosticCache_.clear();
         }
-        RefreshWorkspaceIndex();
-        diagnosticCache_.clear();
+        RequestWorkspaceIndexRefresh();
         return nlohmann::json::object();
     }
 
@@ -1189,6 +1248,70 @@ private:
 
     std::unordered_map<std::string, WorkspaceFileMeta> workspaceFileMeta_;
 
+    mutable std::mutex              workspaceMutex_;
+    mutable std::mutex              bgMutex_;
+    mutable std::condition_variable bgCv_;
+    mutable std::condition_variable bgDoneCv_;
+    bool                            bgStop_{false};
+    bool                            bgPending_{false};
+    bool                            bgRunning_{false};
+    std::uint64_t                   bgRequestedGeneration_{0};
+    std::uint64_t                   bgCompletedGeneration_{0};
+    std::thread                     workspaceThread_;
+
+    void RequestWorkspaceIndexRefresh() {
+        {
+            std::lock_guard lk(bgMutex_);
+            ++bgRequestedGeneration_;
+            bgPending_ = true;
+        }
+        bgCv_.notify_one();
+    }
+
+    void WaitForWorkspaceIndexReady() const {
+        std::unique_lock lk(bgMutex_);
+        bgDoneCv_.wait(lk, [&] {
+            return !bgPending_ && !bgRunning_ && bgCompletedGeneration_ >= bgRequestedGeneration_;
+        });
+    }
+
+    void IndexWorker() {
+        for (;;) {
+            std::uint64_t target = 0;
+            {
+                std::unique_lock lk(bgMutex_);
+                bgCv_.wait(lk, [&] {
+                    return bgStop_ || bgPending_;
+                });
+                if (bgStop_ && !bgPending_)
+                    return;
+                bgPending_ = false;
+                bgRunning_ = true;
+                target     = bgRequestedGeneration_;
+            }
+            {
+                std::lock_guard lk(workspaceMutex_);
+                try {
+                    RefreshWorkspaceIndex();
+                } catch (...) {
+                    // 后台索引失败不应终止进程；下一次事件可重新触发扫描
+                }
+            }
+            {
+                std::lock_guard lk(bgMutex_);
+                bgRunning_ = false;
+                if (target > bgCompletedGeneration_)
+                    bgCompletedGeneration_ = target;
+            }
+            bgDoneCv_.notify_all();
+            {
+                std::lock_guard lk(bgMutex_);
+                if (bgStop_)
+                    return;
+            }
+        }
+    }
+
     void EraseWorkspaceFile(const std::string &uri) {
         workspaceFiles_.erase(uri);
         workspaceFileMeta_.erase(uri);
@@ -1354,6 +1477,8 @@ private:
     }
 
     auto FindDocumentText(const std::string &uri) const -> std::optional<std::string> {
+        WaitForWorkspaceIndexReady();
+        std::lock_guard lk(workspaceMutex_);
         if (const auto *doc = document_->Get(uri))
             return doc->text;
         if (const auto it = workspaceFiles_.find(uri); it != workspaceFiles_.end())
@@ -1362,6 +1487,8 @@ private:
     }
 
     auto CollectWorkspaceDocuments() const -> std::vector<WorkspaceDocument> {
+        WaitForWorkspaceIndexReady();
+        std::lock_guard                          lk(workspaceMutex_);
         std::map<std::string, WorkspaceDocument> docs;
         for (const auto &[uri, text] : workspaceFiles_)
             docs[uri] = WorkspaceDocument{uri, text, false, 0};

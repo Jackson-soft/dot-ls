@@ -200,6 +200,33 @@ private:
         sendServerRequest("workspace/textDocumentContent/refresh", nlohmann::json{{"uri", uri}});
     }
 
+    // 文件系统事件后，对受影响的文档请求刷新服务端提供的文档内容
+    void NotifyTextDocumentContentRefreshForFileEvent(const std::string &method, const nlohmann::json &params) {
+        if (!clientTextDocumentContentSupport_ || !params.is_object())
+            return;
+        const auto refreshUri = [&](const nlohmann::json &value) {
+            if (value.is_string())
+                RequestTextDocumentContentRefresh(value.get<std::string>());
+        };
+        if (method == "workspace/didChangeWatchedFiles" && params.contains("changes") && params["changes"].is_array()) {
+            for (const auto &change : params["changes"]) {
+                if (change.is_object() && change.contains("uri"))
+                    refreshUri(change["uri"]);
+            }
+        } else if ((method == "workspace/didCreateFiles" || method == "workspace/didDeleteFiles"
+                    || method == "workspace/didRenameFiles")
+                   && params.contains("files") && params["files"].is_array()) {
+            for (const auto &file : params["files"]) {
+                if (!file.is_object())
+                    continue;
+                if (file.contains("uri"))
+                    refreshUri(file["uri"]);
+                if (file.contains("newUri"))
+                    refreshUri(file["newUri"]);
+            }
+        }
+    }
+
     // ── 辅助：动态注册文件监听器（LSP 3.16 dynamic registration）────────────
     void RegisterFileWatchers() {
         nlohmann::json watchers = nlohmann::json::array();
@@ -233,6 +260,11 @@ private:
             sendServerRequest("workspace/diagnostic/refresh", nlohmann::json::object());
     }
 
+    void RequestFoldingRangeRefresh() {
+        if (clientFoldingRangeRefresh_)
+            sendServerRequest("workspace/foldingRange/refresh", nlohmann::json::object());
+    }
+
     void RequestRefreshes() {
         RequestDiagnosticRefresh();
         if (clientSemanticTokensRefresh_)
@@ -243,8 +275,7 @@ private:
             sendServerRequest("workspace/codeLens/refresh", nlohmann::json::object());
         if (clientInlineValueRefresh_)
             sendServerRequest("workspace/inlineValue/refresh", nlohmann::json::object());
-        if (clientFoldingRangeRefresh_)
-            sendServerRequest("workspace/foldingRange/refresh", nlohmann::json::object());
+        RequestFoldingRangeRefresh();
     }
 
     // ── 辅助：请求客户端工作区配置（LSP 3.16 workspace/configuration）─────────
@@ -827,7 +858,8 @@ private:
                 //  - 否则若客户端支持 window.workDoneProgress，主动创建 token。
                 bool           withProgress = false;
                 nlohmann::json progressToken;
-                if (method == "textDocument/diagnostic" || method == "workspace/diagnostic") {
+                if (method == "textDocument/diagnostic" || method == "workspace/diagnostic"
+                    || method == "textDocument/rangesFormatting" || method == "textDocument/inlineCompletion") {
                     if (request->Params().contains("workDoneToken")) {
                         progressToken = request->Params()["workDoneToken"];
                         withProgress  = true;
@@ -867,7 +899,9 @@ private:
                         const auto &caps = p["capabilities"];
                         if (caps.contains("workspace") && caps["workspace"].is_object()
                             && caps["workspace"].contains("textDocumentContent")) {
-                            clientTextDocumentContentSupport_ = true;
+                            const auto &tdc = caps["workspace"]["textDocumentContent"];
+                            if (tdc.is_object() || (tdc.is_boolean() && tdc.get<bool>()))
+                                clientTextDocumentContentSupport_ = true;
                         }
                         if (caps.contains("workspace") && caps["workspace"].is_object()
                             && caps["workspace"].contains("didChangeWatchedFiles")
@@ -980,6 +1014,15 @@ private:
                     RequestTextDocumentContentRefresh(p["textDocument"]["uri"].template get<std::string>());
                 }
             }
+
+            // LSP 3.18: 文件系统事件后通知客户端刷新受影响文档的内容 / folding ranges
+            if (method == "workspace/didChangeWatchedFiles" || method == "workspace/didCreateFiles"
+                || method == "workspace/didDeleteFiles" || method == "workspace/didRenameFiles") {
+                NotifyTextDocumentContentRefreshForFileEvent(method, request->Params());
+                RequestFoldingRangeRefresh();
+            }
+            if (method == "workspace/didChangeWorkspaceFolders")
+                RequestFoldingRangeRefresh();
 
             // 文档关闭后清除该文档的诊断信息（pull diagnostics 客户端自行拉取，无需推送）
             if (!clientPullDiagnosticsSupport_ && method == "textDocument/didClose") {

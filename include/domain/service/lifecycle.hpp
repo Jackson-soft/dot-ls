@@ -73,7 +73,8 @@ public:
         result.capabilities.documentFormattingProvider      = true;
         result.capabilities.documentRangeFormattingProvider = true;
         // LSP 3.18: 支持一次格式化多个区间（textDocument/rangesFormatting）
-        result.capabilities.documentRangeFormattingRangesSupport = true;
+        result.capabilities.documentRangeFormattingRangesSupport    = true;
+        result.capabilities.documentRangeFormattingWorkDoneProgress = true;
 
         // 启用文档符号
         result.capabilities.documentSymbolProvider = true;
@@ -136,7 +137,8 @@ public:
         result.capabilities.colorProvider = true;
 
         // LSP 3.18: Inline Completion（行内/ghost text 补全）
-        result.capabilities.inlineCompletionProvider = true;
+        result.capabilities.inlineCompletionProvider         = true;
+        result.capabilities.inlineCompletionWorkDoneProgress = true;
 
         // LSP 3.18: Workspace Text Document Content（服务端为客户端提供文档内容）
         result.capabilities.textDocumentContent.schemes = {"file", "untitled"};

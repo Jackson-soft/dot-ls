@@ -436,8 +436,10 @@ TEST_CASE("lifecycle: advertise 3.18 inlineCompletion capability", "[lsp][capabi
     auto                       result   = lifecycle.Initialize(params);
     auto                       capsJson = result.capabilities.Encode();
     REQUIRE(result.capabilities.inlineCompletionProvider);
+    REQUIRE(result.capabilities.inlineCompletionWorkDoneProgress);
     REQUIRE(capsJson.contains("inlineCompletionProvider"));
-    REQUIRE(capsJson["inlineCompletionProvider"].template get<bool>());
+    REQUIRE(capsJson["inlineCompletionProvider"].is_object());
+    REQUIRE(capsJson["inlineCompletionProvider"]["workDoneProgress"].template get<bool>());
 }
 
 TEST_CASE("lifecycle: advertise 3.18 rangesFormatting capability", "[lsp][capability][3.18]") {
@@ -446,8 +448,10 @@ TEST_CASE("lifecycle: advertise 3.18 rangesFormatting capability", "[lsp][capabi
     auto                       result   = lifecycle.Initialize(params);
     auto                       capsJson = result.capabilities.Encode();
     REQUIRE(result.capabilities.documentRangeFormattingRangesSupport);
+    REQUIRE(result.capabilities.documentRangeFormattingWorkDoneProgress);
     REQUIRE(capsJson["documentRangeFormattingProvider"].is_object());
     REQUIRE(capsJson["documentRangeFormattingProvider"]["rangesSupport"].template get<bool>());
+    REQUIRE(capsJson["documentRangeFormattingProvider"]["workDoneProgress"].template get<bool>());
 }
 
 TEST_CASE("lifecycle: advertise 3.18 workspace textDocumentContent capability", "[lsp][capability][3.18]") {
@@ -1554,6 +1558,10 @@ TEST_CASE("call hierarchy: outgoing calls aggregate across workspace documents",
     REQUIRE(outgoing.is_array());
     REQUIRE(outgoing.size() == 1);
     REQUIRE(outgoing[0]["to"]["name"].template get<std::string>() == "C");
+    // 跨文档 outgoing 的 fromRanges 应与原 item 文档坐标一致
+    REQUIRE(outgoing[0]["fromRanges"].is_array());
+    REQUIRE(outgoing[0]["fromRanges"][0]["start"]["character"].template get<std::uint64_t>()
+            == prepared[0]["selectionRange"]["start"]["character"].template get<std::uint64_t>());
 }
 
 TEST_CASE("workspace: incremental folder updates preserve other folders", "[workspace][folders]") {
@@ -1687,6 +1695,52 @@ TEST_CASE("workspace: refresh detects changed file content", "[workspace][index]
     REQUIRE_FALSE(hasName("OLD_NODE"));
     REQUIRE(hasName("NEW_NODE_LONGER"));
     fs::remove_all(dir, ec);
+}
+
+TEST_CASE("semantic tokens: range filters tokens before start column", "[semanticTokens]") {
+    domain::service::Language language;
+    lsp::Range                range;
+    range.start.line      = 0;
+    range.start.character = 12;
+    range.end.line        = 0;
+    range.end.character   = 20;
+    auto tokens           = language.SemanticTokensRange("digraph G { A -> B }", range);
+    REQUIRE_FALSE(tokens.data.empty());
+    REQUIRE(tokens.data[1] >= 12);  // 首个 token 的字符偏移应不小于 range 起点
+}
+
+TEST_CASE("initialize params: decode optional clientInfo version and workspace folder fields", "[lsp][decode]") {
+    lsp::InitializeParams params;
+    params.Decode(nlohmann::json{{"clientInfo", {{"name", "client"}}},
+                                 {"workspaceFolders", nlohmann::json::array({{{"uri", "file:///tmp/a"}}})}});
+    REQUIRE(params.clientInfo.name == "client");
+    REQUIRE(params.clientInfo.version.empty());
+    REQUIRE(params.workspaceFolders.size() == 1);
+    REQUIRE(params.workspaceFolders[0].uri == "file:///tmp/a");
+    REQUIRE(params.workspaceFolders[0].name.empty());
+}
+
+TEST_CASE("client capabilities: decode 3.18 inlineCompletion / textDocumentContent", "[lsp][capability][3.18]") {
+    lsp::ClientCapabilities caps;
+    caps.Decode(nlohmann::json{{"textDocument", {{"inlineCompletion", {{"dynamicRegistration", true}}}}},
+                               {"workspace", {{"textDocumentContent", {{"dynamicRegistration", true}}}}}});
+    REQUIRE(caps.inlineCompletionSupport);
+    REQUIRE(caps.inlineCompletionDynamicRegistration);
+    REQUIRE(caps.textDocumentContentSupport);
+    REQUIRE(caps.textDocumentContentDynamicRegistration);
+}
+
+TEST_CASE("textDocumentContent: respects supported uri schemes", "[lsp][content][3.18]") {
+    application::App app;
+    app.DidOpen(nlohmann::json{
+        {"textDocument",
+         {{"uri", "untitled:Untitled-1"}, {"languageId", "dot"}, {"version", 1}, {"text", "digraph G {}"}}}});
+    auto untitled = app.TextDocumentContent(nlohmann::json{{"uri", "untitled:Untitled-1"}});
+    REQUIRE_FALSE(untitled.is_null());
+    REQUIRE(untitled["text"].template get<std::string>() == "digraph G {}");
+
+    auto unsupported = app.TextDocumentContent(nlohmann::json{{"uri", "ftp://example.com/a.dot"}});
+    REQUIRE(unsupported.is_null());
 }
 
 TEST_CASE("cancel registry: marks current and pending requests", "[cancel]") {
