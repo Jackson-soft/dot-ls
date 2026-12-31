@@ -1,0 +1,791 @@
+#pragma once
+
+// 用户界面层
+
+#include "application/app.hpp"
+#include "infrastructure/common/cancel.hpp"
+#include "infrastructure/common/ring_buffer.hpp"
+#include "jsonrpc/request.hpp"
+#include "jsonrpc/response.hpp"
+#include "presentation/bootstrap.hpp"
+#include "presentation/handler/document_handler.hpp"
+#include "presentation/handler/language_handler.hpp"
+#include "presentation/handler/lifecycle_handler.hpp"
+#include "presentation/handler/progress_handler.hpp"
+#include "presentation/handler/server_hooks.hpp"
+#include "presentation/router/message_router.hpp"
+#include "protocol/lsp/basic.hpp"
+#include "protocol/lsp/flag.hpp"
+
+#include <algorithm>
+#include <array>
+#include <boost/asio.hpp>
+#include <boost/asio/awaitable.hpp>
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/detached.hpp>
+#include <boost/asio/use_awaitable.hpp>
+#include <boost/pool/object_pool.hpp>
+#include <condition_variable>
+#include <cstdlib>
+#include <deque>
+#include <format>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <nlohmann/json.hpp>
+#include <optional>
+#include <print>
+#include <span>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <utility>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
+namespace presentation {
+
+// LSP 生命周期状态
+// Uninitialized ──(initialize)──► Running ──(shutdown)──► ShuttingDown
+//                                                              │
+//                                                         (exit) ▼
+//                                                         std::exit(0)
+enum class State { Uninitialized, Running, ShuttingDown };
+
+// ── 平台相关 I/O 类型 ─────────────────────────────────────────────────────────
+#ifdef _WIN32
+using StdioStream = boost::asio::windows::stream_handle;
+#else
+using StdioStream = boost::asio::posix::stream_descriptor;
+#endif
+
+class Server : public handler::ServerHooks {
+public:
+    explicit Server(boost::asio::io_context &ioCtx)
+        : io_(ioCtx),
+#ifdef _WIN32
+          stdin_(ioCtx, ::GetStdHandle(STD_INPUT_HANDLE)), stdout_(ioCtx, ::GetStdHandle(STD_OUTPUT_HANDLE))
+#else
+          stdin_(ioCtx, ::dup(STDIN_FILENO)), stdout_(ioCtx, ::dup(STDOUT_FILENO))
+#endif
+    {
+        worker_ = std::thread([this] {
+            WorkerLoop();
+        });
+    }
+
+    ~Server() {
+        {
+            std::lock_guard lk(queueMutex_);
+            stopWorker_ = true;
+        }
+        workerCv_.notify_all();
+        if (worker_.joinable())
+            worker_.join();
+        Close();
+    }
+
+    auto Run() -> boost::asio::awaitable<void> {
+        try {
+            while (true) {
+                if (auto message = co_await read(); !message.empty()) {
+                    if (TryHandleCancel(message))
+                        continue;
+                    EnqueueWork(std::move(message));
+                }
+            }
+        } catch (const boost::system::system_error &e) {
+            // 客户端断开（EOF）或 io_context 停止时正常退出，其他错误记录
+            if (e.code() != boost::asio::error::eof && e.code() != boost::asio::error::operation_aborted
+                && e.code() != boost::asio::error::broken_pipe) {
+                std::print(stderr, "[dot-ls] unexpected I/O error: {}\n", e.what());
+            }
+            Close();
+        } catch (const std::exception &e) {
+            // 防御性兜底：co_spawn(..., boost::asio::detached) 会静默丢弃从协程逃逸的
+            // 异常（既不 terminate 也不记录），导致进程无声无息地退出。任何未被
+            // dispatch() 内部 try/catch 捕获的异常（例如消息头解析失败）都必须在这里
+            // 落地记录，否则客户端只会看到连接被莫名关闭，没有任何诊断信息。
+            std::print(stderr, "[dot-ls] unexpected error, server stopping: {}\n", e.what());
+            Close();
+        } catch (...) {
+            std::print(stderr, "[dot-ls] unknown unexpected error, server stopping\n");
+            Close();
+        }
+    }
+
+    // ── 服务端主动弹窗 / 日志（window/showMessage, window/logMessage） ──────────
+    // MessageType: 1=Error, 2=Warning, 3=Info, 4=Log
+    void ShowMessage(int type, std::string_view msg) {
+        sendNotification("window/showMessage", nlohmann::json{{"type", type}, {"message", msg}});
+    }
+
+    void LogMessage(int type, std::string_view msg) {
+        sendNotification("window/logMessage", nlohmann::json{{"type", type}, {"message", msg}});
+    }
+
+    // ── 可选 server → client 请求 / 通知辅助方法 ──────────────────────────────
+    void ShowDocument(const nlohmann::json &params, std::function<void(const nlohmann::json &)> onResponse = {}) {
+        sendServerRequest("window/showDocument", params, std::move(onResponse));
+    }
+
+    void ShowMessageRequest(const nlohmann::json &params, std::function<void(const nlohmann::json &)> onResponse = {}) {
+        sendServerRequest("window/showMessageRequest", params, std::move(onResponse));
+    }
+
+    void TelemetryEvent(const nlohmann::json &data) {
+        sendNotification("telemetry/event", data);
+    }
+
+    void Close() {
+        if (stdin_.is_open())
+            stdin_.close();
+        if (stdout_.is_open())
+            stdout_.close();
+    }
+
+private:
+    // ── 生命周期处理器 ───────────────────────────────────────────────────────────
+
+    // shutdown: 标记服务端准备退出，返回 null（等 exit 通知再真正退出）
+    auto Shutdown(const nlohmann::json & /*params*/) -> nlohmann::json {
+        UnregisterFileWatchers();
+        state_ = State::ShuttingDown;
+        return nullptr;  // LSP 规范要求 shutdown 结果为 null
+    }
+
+    // exit: shutdown 之后收到 exit → 正常退出(0)；未经 shutdown 直接 exit → 异常退出(1)
+    auto Exit(const nlohmann::json & /*params*/) -> nlohmann::json {
+        Close();
+        std::exit(state_ == State::ShuttingDown ? 0 : 1);
+    }
+
+    // ── 辅助：构造 JSON-RPC 错误对象 ─────────────────────────────────────────────
+    static auto makeError(int code, std::string_view message) -> nlohmann::json {
+        return nlohmann::json{{"code", code}, {"message", message}};
+    }
+
+    // ── ServerHooks：向 handler 暴露的客户端能力与进度 token ─────────────────────
+    [[nodiscard]] bool WatchesDynamicRegistration() const override {
+        return clientWatchesDynamicRegistration_;
+    }
+
+    [[nodiscard]] bool SupportsWorkspaceConfiguration() const override {
+        return clientConfigurationSupport_;
+    }
+
+    [[nodiscard]] bool SupportsWorkspaceFolders() const override {
+        return clientWorkspaceFoldersSupport_;
+    }
+
+    [[nodiscard]] bool SupportsPullDiagnostics() const override {
+        return clientPullDiagnosticsSupport_;
+    }
+
+    [[nodiscard]] bool SupportsTextDocumentContent() const override {
+        return clientTextDocumentContentSupport_;
+    }
+
+    [[nodiscard]] bool SupportsApplyEdit() const override {
+        return clientApplyEditSupport_;
+    }
+
+    [[nodiscard]] bool SupportsWorkDoneProgressCreate() const override {
+        return clientWorkDoneProgressCreate_;
+    }
+
+    [[nodiscard]] auto NextProgressToken() -> std::string override {
+        return std::to_string(++progressTokenCounter_);
+    }
+
+    // ── 辅助：发送服务端主动请求（可选择性注册响应回调）─────────────────
+    void sendServerRequest(const std::string                          &method,
+                           const nlohmann::json                       &params,
+                           std::function<void(const nlohmann::json &)> onResponse = {}) override {
+        const int      id = ++serverRequestId_;
+        nlohmann::json req;
+        req["jsonrpc"] = "2.0";
+        req["id"]      = id;
+        req["method"]  = method;
+        req["params"]  = params;
+        if (onResponse)
+            pendingServerRequests_[id] = std::move(onResponse);
+        const std::string body = req.dump();
+        enqueueTx(std::format("{}{}{}{}", lsp::HeaderLen, body.size(), lsp::Delimiter, body));
+    }
+
+    // ── 辅助：处理客户端发回的响应消息（服务端主动请求的回包）─────────
+    void handleResponse(const nlohmann::json &msg) {
+        if (!msg.contains("id") || !msg["id"].is_number_integer())
+            return;
+        const int id = msg["id"].get<int>();
+        if (auto it = pendingServerRequests_.find(id); it != pendingServerRequests_.end()) {
+            auto callback = std::move(it->second);
+            pendingServerRequests_.erase(it);
+            try {
+                callback(msg);
+            } catch (const std::exception &e) {
+                std::print(stderr, "[dot-ls] response handler error: {}\n", e.what());
+            }
+        }
+    }
+
+    // ── 辅助：通知客户端刷新指定文档的内容（LSP 3.18，server → client）───
+    void RequestTextDocumentContentRefresh(const std::string &uri) override {
+        sendServerRequest("workspace/textDocumentContent/refresh", nlohmann::json{{"uri", uri}});
+    }
+
+    // 文件系统事件后，对受影响的文档请求刷新服务端提供的文档内容
+    void NotifyTextDocumentContentRefreshForFileEvent(const std::string    &method,
+                                                      const nlohmann::json &params) override {
+        if (!clientTextDocumentContentSupport_ || !params.is_object())
+            return;
+        const auto refreshUri = [&](const nlohmann::json &value) {
+            if (value.is_string())
+                RequestTextDocumentContentRefresh(value.get<std::string>());
+        };
+        if (method == "workspace/didChangeWatchedFiles" && params.contains("changes") && params["changes"].is_array()) {
+            for (const auto &change : params["changes"]) {
+                if (change.is_object() && change.contains("uri"))
+                    refreshUri(change["uri"]);
+            }
+        } else if ((method == "workspace/didCreateFiles" || method == "workspace/didDeleteFiles"
+                    || method == "workspace/didRenameFiles")
+                   && params.contains("files") && params["files"].is_array()) {
+            for (const auto &file : params["files"]) {
+                if (!file.is_object())
+                    continue;
+                if (file.contains("uri"))
+                    refreshUri(file["uri"]);
+                if (file.contains("newUri"))
+                    refreshUri(file["newUri"]);
+            }
+        }
+    }
+
+    // ── 辅助：动态注册文件监听器（LSP 3.16 dynamic registration）────────────
+    void RegisterFileWatchers() override {
+        nlohmann::json watchers = nlohmann::json::array();
+        watchers.push_back(nlohmann::json{{"globPattern", "**/*.dot"}, {"kind", 7}});
+        nlohmann::json registration;
+        registration["id"]              = "dot-ls-watch-dot-files";
+        registration["method"]          = "workspace/didChangeWatchedFiles";
+        registration["registerOptions"] = nlohmann::json{{"watchers", watchers}};
+        nlohmann::json params;
+        params["registrations"] = nlohmann::json::array({registration});
+        sendServerRequest("client/registerCapability", params);
+        fileWatcherRegistered_ = true;
+    }
+
+    // ── 辅助：反注册文件监听器（shutdown 时发送）───────────────────────────
+    void UnregisterFileWatchers() {
+        if (!fileWatcherRegistered_)
+            return;
+        nlohmann::json unregistration;
+        unregistration["id"]     = "dot-ls-watch-dot-files";
+        unregistration["method"] = "workspace/didChangeWatchedFiles";
+        nlohmann::json params;
+        params["unregisterations"] = nlohmann::json::array({unregistration});
+        sendServerRequest("client/unregisterCapability", params);
+        fileWatcherRegistered_ = false;
+    }
+
+    // ── 辅助：请求客户端刷新各类派生数据（LSP 3.16/3.17 workspace/*/refresh）──
+    void RequestDiagnosticRefresh() override {
+        if (clientDiagnosticRefresh_)
+            sendServerRequest("workspace/diagnostic/refresh", nlohmann::json::object());
+    }
+
+    void RequestFoldingRangeRefresh() override {
+        if (clientFoldingRangeRefresh_)
+            sendServerRequest("workspace/foldingRange/refresh", nlohmann::json::object());
+    }
+
+    void RequestRefreshes() override {
+        RequestDiagnosticRefresh();
+        if (clientSemanticTokensRefresh_)
+            sendServerRequest("workspace/semanticTokens/refresh", nlohmann::json::object());
+        if (clientInlayHintRefresh_)
+            sendServerRequest("workspace/inlayHint/refresh", nlohmann::json::object());
+        if (clientCodeLensRefresh_)
+            sendServerRequest("workspace/codeLens/refresh", nlohmann::json::object());
+        if (clientInlineValueRefresh_)
+            sendServerRequest("workspace/inlineValue/refresh", nlohmann::json::object());
+        RequestFoldingRangeRefresh();
+    }
+
+    // ── 辅助：请求客户端工作区配置（LSP 3.16 workspace/configuration）─────────
+    void RequestWorkspaceConfiguration() override {
+        nlohmann::json item;
+        item["section"] = "dot-ls";
+        nlohmann::json params;
+        params["items"] = nlohmann::json::array({item});
+        sendServerRequest("workspace/configuration", params, [this](const nlohmann::json &msg) {
+            if (!msg.contains("result") || !msg["result"].is_array() || msg["result"].empty())
+                return;
+            app_->ApplySettings(msg["result"][0]);
+        });
+    }
+
+    // ── 辅助：向客户端请求当前工作区文件夹（LSP 3.16 workspace/workspaceFolders）──
+    void RequestWorkspaceFolders() override {
+        sendServerRequest("workspace/workspaceFolders", nlohmann::json::object(), [this](const nlohmann::json &msg) {
+            if (msg.contains("result") && msg["result"].is_array())
+                app_->SetWorkspaceFolders(msg["result"]);
+        });
+    }
+
+    // ── 辅助：发送 $/logTrace（当客户端通过 $/setTrace 启用 trace 时）──────────
+    void SendTrace(std::string_view message, std::string_view verbose = {}) {
+        nlohmann::json params;
+        params["message"] = std::string(message);
+        if (!verbose.empty())
+            params["verbose"] = std::string(verbose);
+        sendNotification("$/logTrace", params);
+    }
+
+    // ── 辅助：发送服务端主动通知 ────────────────────────────────────────────────────────
+    void sendNotification(const std::string &method, const nlohmann::json &params) override {
+        nlohmann::json notif;
+        notif["jsonrpc"]       = "2.0";
+        notif["method"]        = method;
+        notif["params"]        = params;
+        const std::string body = notif.dump();
+        enqueueTx(std::format("{}{}{}{}", lsp::HeaderLen, body.size(), lsp::Delimiter, body));
+    }
+
+    // ── 辅助：发送 $/progress 工作进度通知 ─────────────────────────────
+    void sendProgress(const nlohmann::json &token, const nlohmann::json &value) override {
+        nlohmann::json params;
+        params["token"] = token;
+        params["value"] = value;
+        sendNotification("$/progress", params);
+    }
+
+    // ── 将格式化响应追加到发送队列 ──────────────────────────────────────────────
+    void sendResponse(uranus::jsonrpc::Response *output) {
+        const auto body = output->String();
+        enqueueTx(std::format("{}{}{}{}", lsp::HeaderLen, body.size(), lsp::Delimiter, body));
+    }
+
+    // ── 辅助：发送错误响应 ────────────────────────────────────────────────────────
+    void sendError(const uranus::jsonrpc::Id &id, int code, std::string_view message) {
+        auto *const output = response_.construct();
+        output->SetId(id);
+        output->SetError(makeError(code, message));
+        sendResponse(output);
+        response_.destroy(output);
+    }
+
+    // ── 辅助：线程安全地入队待发送消息，并在 IO 线程上触发刷出 ──────────────
+    void enqueueTx(std::string msg) {
+        bool needPost = false;
+        {
+            std::lock_guard lk(txMutex_);
+            txQueue_.push_back(std::move(msg));
+            if (!flushing_) {
+                flushing_ = true;
+                needPost  = true;
+            }
+        }
+        if (needPost) {
+            boost::asio::post(io_.get_executor(), [this] {
+                boost::asio::co_spawn(io_, FlushLoop(), boost::asio::detached);
+            });
+        }
+    }
+
+    // ── 将 txQueue_ 中的消息依次刷入 stdout（仅在 IO 线程上运行）─────────────
+    auto FlushLoop() -> boost::asio::awaitable<void> {
+        try {
+            for (;;) {
+                std::string msg;
+                {
+                    std::lock_guard lk(txMutex_);
+                    if (txQueue_.empty()) {
+                        flushing_ = false;
+                        co_return;
+                    }
+                    msg = std::move(txQueue_.front());
+                    txQueue_.pop_front();
+                }
+                co_await boost::asio::async_write(stdout_, boost::asio::buffer(msg), boost::asio::use_awaitable);
+            }
+        } catch (const boost::system::system_error &e) {
+            {
+                std::lock_guard lk(txMutex_);
+                flushing_ = false;
+            }
+            if (e.code() != boost::asio::error::eof && e.code() != boost::asio::error::operation_aborted
+                && e.code() != boost::asio::error::broken_pipe) {
+                std::print(stderr, "[dot-ls] write error: {}\n", e.what());
+            }
+            Close();
+        }
+    }
+
+    // ── 读取一条完整的 LSP 消息体 ─────────────────────────────────────────────────
+    auto read() -> boost::asio::awaitable<std::string> {
+        while (true) {
+            // 反复尝试从缓冲区解析：上一次 async_read_some 可能已经一次性读入了多条
+            // 流水线消息（客户端连续发送 didOpen/didChange 等被合并进同一次系统调用
+            // 读取的情况很常见），或者刚跳过一段畸形头部后，缓冲区里可能立刻就暴露出
+            // 下一条完整消息。tryParseMessage() 每次至多消费一段坏数据或一条消息，
+            // 因此只要它让缓冲区变小（取得了进展），就必须继续重试，而不能想当然地
+            // 转去阻塞读取新字节——那样会让已经缓冲好的消息永远等不到处理时机
+            // （客户端往往要等服务端先响应，才会发送下一条消息，从而造成永久卡死）。
+            for (;;) {
+                const auto sizeBefore = rxBuf_.size();
+                if (auto msg = tryParseMessage()) {
+                    co_return std::move(*msg);
+                }
+                if (rxBuf_.size() == sizeBefore) {
+                    break;  // 没有取得任何进展：确实需要更多字节才能继续
+                }
+            }
+
+            // 缓冲区中没有完整消息，才真正阻塞读取更多字节
+            std::array<char, 4096> tmp{};
+            const std::size_t n = co_await stdin_.async_read_some(boost::asio::buffer(tmp), boost::asio::use_awaitable);
+            const auto        written = rxBuf_.push(std::span<const char>(tmp.data(), n));
+            if (written < n) {
+                std::print(stderr, "[dot-ls] warn: rx buffer full, {} byte(s) dropped\n", n - written);
+            }
+        }
+    }
+
+    // ── 从接收环形缓冲区解析一条完整消息（无副作用地探测，成功后消费） ────────────────
+    auto tryParseMessage() -> std::optional<std::string> {
+        // 查找头部结束标记 "\r\n\r\n"
+        constexpr std::array<char, 4> kDelim   = {'\r', '\n', '\r', '\n'};
+        const std::size_t             delimPos = rxBuf_.find(std::span<const char>(kDelim.data(), kDelim.size()));
+        if (delimPos == infrastructure::common::RingBuffer<char>::npos)
+            return std::nullopt;
+
+        // 提取并解析头部
+        std::string header(delimPos, '\0');
+        rxBuf_.copy_out(delimPos, header.data());
+
+        const auto prefixPos = header.find(lsp::HeaderLen);
+        if (prefixPos == std::string::npos) {
+            rxBuf_.consume(delimPos + kDelim.size());  // 跳过格式错误的头部
+            return std::nullopt;
+        }
+
+        // std::stoul 在值非数字 / 超出范围时会抛出 std::invalid_argument /
+        // std::out_of_range。此处若不捕获，异常会从 read() 一路逃逸到
+        // co_spawn(..., boost::asio::detached) 的协程边界——detached 会静默丢弃
+        // 该异常，既不 terminate 也不记录任何日志，导致整个 server 进程无声退出。
+        // 因此必须像格式错误的头部一样，将其当作坏消息跳过并继续读取。
+        std::size_t bodyLen = 0;
+        try {
+            bodyLen = std::stoul(header.substr(prefixPos + lsp::HeaderLen.size()));
+        } catch (const std::exception &e) {
+            std::print(stderr, "[dot-ls] warn: invalid Content-Length header, skipping: {}\n", e.what());
+            rxBuf_.consume(delimPos + kDelim.size());  // 跳过格式错误的头部
+            return std::nullopt;
+        }
+
+        // body 尚未完全到达，继续读
+        if (rxBuf_.size() < delimPos + kDelim.size() + bodyLen)
+            return std::nullopt;
+
+        // 消费头部 + 分隔符，提取 body
+        rxBuf_.consume(delimPos + kDelim.size());
+        std::string body(bodyLen, '\0');
+        for (std::size_t i = 0; i < bodyLen; ++i)
+            rxBuf_.pop(body[i]);
+        return body;
+    }
+
+    // ── 工作线程：顺序处理请求，IO 线程只负责读取和取消通知 ──────────────
+    void EnqueueWork(std::string body) {
+        {
+            std::lock_guard lk(queueMutex_);
+            workQueue_.push_back(std::move(body));
+        }
+        workerCv_.notify_one();
+    }
+
+    void WorkerLoop() {
+        for (;;) {
+            std::string body;
+            {
+                std::unique_lock lk(queueMutex_);
+                workerCv_.wait(lk, [this] {
+                    return stopWorker_ || !workQueue_.empty();
+                });
+                if (stopWorker_ && workQueue_.empty())
+                    return;
+                body = std::move(workQueue_.front());
+                workQueue_.pop_front();
+            }
+            dispatch(body);
+        }
+    }
+
+    static auto IdKeyFromJson(const nlohmann::json &id) -> std::string {
+        if (id.is_number_integer())
+            return "i:" + std::to_string(id.template get<long long>());
+        if (id.is_string())
+            return "s:" + id.template get<std::string>();
+        return {};
+    }
+
+    static auto IdKeyFromId(const uranus::jsonrpc::Id &id) -> std::string {
+        if (std::holds_alternative<int>(id))
+            return "i:" + std::to_string(std::get<int>(id));
+        if (std::holds_alternative<std::string>(id))
+            return "s:" + std::get<std::string>(id);
+        return {};
+    }
+
+    // 在 IO 线程上快速识别并处理 $/cancelRequest 通知
+    bool TryHandleCancel(const std::string &body) {
+        if (body.find("$/cancelRequest") == std::string::npos)
+            return false;
+        nlohmann::json msg;
+        try {
+            msg = nlohmann::json::parse(body);
+        } catch (const std::exception &) {
+            return false;
+        }
+        if (!msg.is_object() || !msg.contains("method") || !msg["method"].is_string()
+            || msg["method"].template get<std::string>() != "$/cancelRequest")
+            return false;
+        if (msg.contains("params") && msg["params"].is_object() && msg["params"].contains("id"))
+            infrastructure::common::CancelRequest(IdKeyFromJson(msg["params"]["id"]));
+        return true;
+    }
+
+    // RAII：请求处理结束时清理取消状态
+    struct CancellationGuard {
+        bool active{false};
+        CancellationGuard() = default;
+
+        ~CancellationGuard() {
+            if (active)
+                infrastructure::common::EndRequest();
+        }
+    };
+
+    // ── 分发并处理一条消息（同步；响应写入 txBuf_，由 flushTx() 统一刷出） ──────────
+    // RAII 守卫：确保 Request 对象无论正常返回、提前 return 还是异常抛出，都会被归还对象池，
+    // 避免早期实现中"抛异常路径下 request_.destroy 被跳过"导致的 object_pool 泄漏。
+    struct RequestGuard {
+        boost::object_pool<uranus::jsonrpc::Request> &pool;
+        uranus::jsonrpc::Request                     *req;
+
+        ~RequestGuard() {
+            pool.destroy(req);
+        }
+    };
+
+    void dispatch(const std::string &body) {
+        // 先判断是否为服务端主动请求的响应（无 method，带 id 且包含 result/error）。
+        // 此类消息不是 JSON-RPC 请求，不能走 Request::Parse（会因缺少 method 而报错）。
+        nlohmann::json raw;
+        try {
+            raw = nlohmann::json::parse(body);
+        } catch (const std::exception &) {
+            const uranus::jsonrpc::Id nullId{nullptr};
+            sendError(nullId, -32700, "Parse error");
+            return;
+        }
+        if (raw.is_object() && !raw.contains("method") && raw.contains("id")
+            && (raw.contains("result") || raw.contains("error"))) {
+            handleResponse(raw);
+            return;
+        }
+
+        auto *const  request = request_.construct();
+        RequestGuard guard{request_, request};
+
+        // LSP 允许 params 为 null 或缺省；uranus 的 Request::Parse 不接受显式 null，
+        // 这里先规范化掉 params: null，避免合法请求被误判为 Parse error。
+        std::string parseBody = body;
+        if (raw.is_object() && raw.contains("params") && raw["params"].is_null()) {
+            raw.erase("params");
+            parseBody = raw.dump();
+        }
+        if (!request->Parse(parseBody)) {
+            // 解析失败：-32700 ParseError
+            // 无法确定 id，按规范返回 null id
+            const uranus::jsonrpc::Id nullId{nullptr};
+            sendError(nullId, -32700, "Parse error");
+            return;
+        }
+
+        const auto &method         = request->Method();
+        const auto &id             = request->GetId();
+        const bool  isNotification = request->IsNotification();
+
+        CancellationGuard cancelGuard;
+        if (!isNotification) {
+            infrastructure::common::BeginRequest(IdKeyFromId(id));
+            cancelGuard.active = true;
+        }
+
+        if (traceLevel_ != "off") {
+            if (traceLevel_ == "verbose")
+                SendTrace(std::string("Received ") + method, body);
+            else
+                SendTrace(std::string("Received ") + method);
+        }
+
+        // ── 生命周期守卫 ──────────────────────────────────────────────────────────
+
+        // 服务端未初始化时只允许 initialize / exit
+        if (state_ == State::Uninitialized && method != "initialize" && method != "exit") {
+            if (!isNotification) {
+                sendError(id, -32002, "Server not initialized");
+            }
+            return;
+        }
+
+        // Running 状态下不允许再次 initialize
+        if (state_ == State::Running && method == "initialize") {
+            if (!isNotification) {
+                sendError(id, -32600, "Invalid request: server already initialized");
+            }
+            return;
+        }
+
+        // shutdown 之后只允许 exit
+        if (state_ == State::ShuttingDown && method != "exit") {
+            if (!isNotification) {
+                sendError(id, -32600, "Invalid request: server is shutting down");
+            }
+            return;
+        }
+
+        // ── 查找并调用处理器 ──────────────────────────────────────────────────────
+        // handler 内部会解析/反序列化客户端传入的任意 JSON（字段缺失、类型不符等），
+        // 一旦抛出异常需要转换为 JSON-RPC 错误响应，而不是让异常穿透协程导致整个进程崩溃。
+        try {
+            if (const auto *handler = router_.Find(method)) {
+                auto progress = progressHandler_.Begin(method, request->Params());
+                auto result   = (*handler)(request->Params());
+                progressHandler_.End(progress);
+
+                lifecycleHandler_.AfterRequest(method, request->Params());
+                documentHandler_.AfterRequest(method, request->Params());
+
+                // initialize 成功后推进状态，并同步客户端能力（已由 ClientCapabilities 统一解析）
+                if (method == "initialize") {
+                    const auto &caps                  = app_->Capabilities();
+                    clientTextDocumentContentSupport_ = caps.textDocumentContentSupport;
+                    clientWatchesDynamicRegistration_ = caps.didChangeWatchedFilesDynamicRegistration;
+                    clientConfigurationSupport_       = caps.workspaceConfiguration;
+                    clientDiagnosticRefresh_          = caps.diagnosticsRefreshSupport;
+                    clientSemanticTokensRefresh_      = caps.semanticTokensRefreshSupport;
+                    clientInlayHintRefresh_           = caps.inlayHintRefreshSupport;
+                    clientCodeLensRefresh_            = caps.codeLensRefreshSupport;
+                    clientInlineValueRefresh_         = caps.inlineValueRefreshSupport;
+                    clientFoldingRangeRefresh_        = caps.foldingRangeRefreshSupport;
+                    clientWorkspaceFoldersSupport_    = caps.workspaceFoldersSupport;
+                    clientApplyEditSupport_           = caps.applyEditSupport;
+                    clientPullDiagnosticsSupport_     = caps.pullDiagnosticsSupport;
+                    clientWorkDoneProgressCreate_     = caps.windowWorkDoneProgress;
+                    state_                            = State::Running;
+                }
+
+                languageHandler_.PostProcessResult(method, result);
+
+                // 若客户端提供 partialResultToken，则将可流式的结果通过 $/progress 分块发送，
+                // 最终响应返回空集合（客户端按规范合并部分结果）。
+                if (!isNotification)
+                    progressHandler_.StreamPartialResults(method, request->Params(), result);
+
+                // 仅对有 id 的请求（非通知）发送响应；若处理期间被取消则返回 RequestCancelled
+                if (!isNotification) {
+                    if (infrastructure::common::IsCanceled()) {
+                        sendError(id, -32800, "Request cancelled");
+                    } else {
+                        auto *const output = response_.construct();
+                        output->SetId(id);
+                        output->SetResult(result);
+                        sendResponse(output);
+                        response_.destroy(output);
+                    }
+                }
+            } else if (!isNotification) {
+                // 未知方法：-32601 MethodNotFound
+                sendError(id, -32601, "Method not found: " + method);
+            }
+
+            documentHandler_.AfterResponse(method, request->Params());
+        } catch (const std::exception &e) {
+            std::print(stderr, "[dot-ls] handler exception for method '{}': {}\n", method, e.what());
+            LogMessage(1, std::string("dot-ls internal error for ") + method + ": " + e.what());
+            if (!isNotification) {
+                sendError(id, -32603, std::string("Internal error: ") + e.what());
+            }
+        } catch (...) {
+            std::print(stderr, "[dot-ls] unknown exception for method '{}'\n", method);
+            LogMessage(1, std::string("dot-ls unknown internal error for ") + method);
+            if (!isNotification) {
+                sendError(id, -32603, "Internal error");
+            }
+        }
+    }
+
+    // ── 成员 ──────────────────────────────────────────────────────────────────────
+    boost::asio::io_context                      &io_;              // 用于从工作线程投递刷出任务
+    StdioStream                                   stdin_;           // 标准输入
+    StdioStream                                   stdout_;          // 标准输出
+    infrastructure::common::RingBuffer<char>      rxBuf_{1 << 20};  // 1 MB 接收环形缓冲区
+    std::deque<std::string>                       txQueue_{};       // 发送消息队列（无容量上限）
+    std::mutex                                    txMutex_;         // 保护 txQueue_ / flushing_
+    bool                                          flushing_{false};
+    std::thread                                   worker_;  // 请求处理工作线程
+    std::mutex                                    queueMutex_;
+    std::condition_variable                       workerCv_;
+    std::deque<std::string>                       workQueue_;
+    bool                                          stopWorker_{false};
+    std::shared_ptr<application::App>             app_{std::make_shared<application::App>(DefaultContext())};
+    MessageRouter                                 router_;
+    handler::ProgressHandler                      progressHandler_{*this};
+    handler::LifecycleHandler                     lifecycleHandler_{router_,
+                                                app_,
+                                                *this,
+                                                [this](const nlohmann::json &params) {
+                                                    return Shutdown(params);
+                                                },
+                                                [this](const nlohmann::json &params) {
+                                                    return Exit(params);
+                                                },
+                                                [this](const nlohmann::json &params) {
+                                                    if (params.contains("value") && params["value"].is_string())
+                                                        traceLevel_ = params["value"].template get<std::string>();
+                                                    return nlohmann::json{};
+                                                }};
+    handler::DocumentHandler                      documentHandler_{router_, app_, *this};
+    handler::LanguageHandler                      languageHandler_{router_, app_, *this};
+    boost::object_pool<uranus::jsonrpc::Request>  request_{};
+    boost::object_pool<uranus::jsonrpc::Response> response_{};
+    State                                         state_{State::Uninitialized};
+    int                                           serverRequestId_{0};  // 服务端主动发起请求的 ID 计数器
+    std::unordered_map<int, std::function<void(const nlohmann::json &)>> pendingServerRequests_{};
+    bool                                                                 clientTextDocumentContentSupport_{false};
+    bool                                                                 clientWatchesDynamicRegistration_{false};
+    bool                                                                 clientConfigurationSupport_{false};
+    bool                                                                 clientWorkspaceFoldersSupport_{false};
+    bool                                                                 clientPullDiagnosticsSupport_{false};
+    bool                                                                 clientApplyEditSupport_{false};
+    bool                                                                 fileWatcherRegistered_{false};
+    bool                                                                 clientDiagnosticRefresh_{false};
+    bool                                                                 clientSemanticTokensRefresh_{false};
+    bool                                                                 clientInlayHintRefresh_{false};
+    bool                                                                 clientCodeLensRefresh_{false};
+    bool                                                                 clientInlineValueRefresh_{false};
+    bool                                                                 clientFoldingRangeRefresh_{false};
+    bool                                                                 clientWorkDoneProgressCreate_{false};
+    int                                                                  progressTokenCounter_{0};
+    std::string                                                          traceLevel_{"off"};
+};
+}  // namespace presentation

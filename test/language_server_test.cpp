@@ -1,23 +1,44 @@
 #include "application/app.hpp"
+#include "application/service/lifecycle.hpp"
+#include "application/service/position_encoding_state.hpp"
 #include "domain/service/dot_attribute_catalog.hpp"
-#include "domain/service/lifecycle.hpp"
-#include "infra/common/cancel.hpp"
-#include "infra/common/text_encoding.hpp"
-#include "infra/formatter/dot_formatter.hpp"
-#include "infra/parser/tree_sitter_adapter.hpp"
+#include "domain/value_object/formatting_options.hpp"
+#include "infrastructure/common/cancel.hpp"
+#include "infrastructure/common/cancellation_adapter.hpp"
+#include "infrastructure/common/file_uri_adapter.hpp"
+#include "infrastructure/common/text_encoding.hpp"
+#include "infrastructure/formatter/dot_formatter.hpp"
+#include "infrastructure/formatter/dot_formatter_adapter.hpp"
+#include "infrastructure/parser/tree_sitter_adapter.hpp"
+#include "infrastructure/parser/tree_sitter_port_adapter.hpp"
+#include "presentation/bootstrap.hpp"
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
+
+namespace {
+
+auto MakeLanguage() -> domain::service::Language {
+    auto positionEncoding = std::make_shared<application::service::PositionEncodingState>();
+    return domain::service::Language(std::make_unique<infrastructure::formatter::DotFormatterAdapter>(),
+                                     std::make_unique<infrastructure::parser::TreeSitterAdapter>(),
+                                     positionEncoding,
+                                     std::make_shared<infrastructure::common::FileUriAdapter>(),
+                                     std::make_shared<infrastructure::common::CancellationAdapter>());
+}
+
+}  // namespace
 
 // ── DotFormatter 单元测试 ─────────────────────────────────────────────────────
 
 TEST_CASE("formatter: basic digraph", "[formatter]") {
-    const std::string                   src = "DIGRAPH G{A->B}";
-    infra::formatter::FormattingOptions opts{.tabSize = 4, .insertSpaces = true};
-    auto                                result = infra::formatter::DotFormatter::Format(src, opts);
+    const std::string                       src = "DIGRAPH G{A->B}";
+    domain::value_object::FormattingOptions opts{.tabSize = 4, .insertSpaces = true};
+    auto                                    result = infrastructure::formatter::DotFormatter::Format(src, opts);
     REQUIRE_FALSE(result.empty());
     REQUIRE(result.find("digraph") != std::string::npos);
     REQUIRE(result.find("A -> B") != std::string::npos);
@@ -25,90 +46,90 @@ TEST_CASE("formatter: basic digraph", "[formatter]") {
 }
 
 TEST_CASE("formatter: attr_list normalized", "[formatter]") {
-    const std::string                   src = "graph G { node [shape=box;color=red] }";
-    infra::formatter::FormattingOptions opts;
-    auto                                result = infra::formatter::DotFormatter::Format(src, opts);
+    const std::string                       src = "graph G { node [shape=box;color=red] }";
+    domain::value_object::FormattingOptions opts;
+    auto                                    result = infrastructure::formatter::DotFormatter::Format(src, opts);
     REQUIRE_FALSE(result.empty());
     REQUIRE(result.find("[shape=box, color=red]") != std::string::npos);
 }
 
 TEST_CASE("formatter: strict keyword preserved", "[formatter]") {
-    const std::string                   src = "strict digraph G { A -> B }";
-    infra::formatter::FormattingOptions opts;
-    auto                                result = infra::formatter::DotFormatter::Format(src, opts);
+    const std::string                       src = "strict digraph G { A -> B }";
+    domain::value_object::FormattingOptions opts;
+    auto                                    result = infrastructure::formatter::DotFormatter::Format(src, opts);
     REQUIRE_FALSE(result.empty());
     REQUIRE(result.find("strict") != std::string::npos);
     REQUIRE(result.find("digraph") != std::string::npos);
 }
 
 TEST_CASE("formatter: subgraph indented", "[formatter]") {
-    const std::string                   src = "digraph G{subgraph cluster_0{A B}}";
-    infra::formatter::FormattingOptions opts{.tabSize = 4, .insertSpaces = true};
-    auto                                result = infra::formatter::DotFormatter::Format(src, opts);
+    const std::string                       src = "digraph G{subgraph cluster_0{A B}}";
+    domain::value_object::FormattingOptions opts{.tabSize = 4, .insertSpaces = true};
+    auto                                    result = infrastructure::formatter::DotFormatter::Format(src, opts);
     REQUIRE_FALSE(result.empty());
     REQUIRE(result.find("subgraph cluster_0") != std::string::npos);
     REQUIRE(result.find("        A") != std::string::npos);
 }
 
 TEST_CASE("formatter: comment preserved", "[formatter]") {
-    const std::string                   src = "digraph G {\n// hello\nA -> B\n}";
-    infra::formatter::FormattingOptions opts;
-    auto                                result = infra::formatter::DotFormatter::Format(src, opts);
+    const std::string                       src = "digraph G {\n// hello\nA -> B\n}";
+    domain::value_object::FormattingOptions opts;
+    auto                                    result = infrastructure::formatter::DotFormatter::Format(src, opts);
     REQUIRE_FALSE(result.empty());
     REQUIRE(result.find("// hello") != std::string::npos);
 }
 
 TEST_CASE("formatter: broken source returns empty", "[formatter]") {
-    const std::string                   src = "digraph G { A ->  ";
-    infra::formatter::FormattingOptions opts;
-    REQUIRE(infra::formatter::DotFormatter::Format(src, opts).empty());
+    const std::string                       src = "digraph G { A ->  ";
+    domain::value_object::FormattingOptions opts;
+    REQUIRE(infrastructure::formatter::DotFormatter::Format(src, opts).empty());
 }
 
 TEST_CASE("formatter: tab indentation option", "[formatter]") {
-    const std::string                   src = "digraph G { A -> B }";
-    infra::formatter::FormattingOptions opts{.tabSize = 4, .insertSpaces = false};
-    auto                                result = infra::formatter::DotFormatter::Format(src, opts);
+    const std::string                       src = "digraph G { A -> B }";
+    domain::value_object::FormattingOptions opts{.tabSize = 4, .insertSpaces = false};
+    auto                                    result = infrastructure::formatter::DotFormatter::Format(src, opts);
     REQUIRE_FALSE(result.empty());
     REQUIRE(result.find('\t') != std::string::npos);
 }
 
 TEST_CASE("formatter: final newline added", "[formatter]") {
-    const std::string                   src = "graph G{}";
-    infra::formatter::FormattingOptions opts;
-    auto                                result = infra::formatter::DotFormatter::Format(src, opts);
+    const std::string                       src = "graph G{}";
+    domain::value_object::FormattingOptions opts;
+    auto                                    result = infrastructure::formatter::DotFormatter::Format(src, opts);
     REQUIRE_FALSE(result.empty());
     REQUIRE(result.back() == '\n');
 }
 
 TEST_CASE("lifecycle: advertise typeDefinition capability", "[lsp][capability]") {
-    domain::service::Lifecycle lifecycle;
-    lsp::InitializeParams      params;
-    auto                       result = lifecycle.Initialize(params);
+    application::service::Lifecycle lifecycle;
+    lsp::InitializeParams           params;
+    auto                            result = lifecycle.Initialize(params);
     REQUIRE(result.capabilities.typeDefinitionProvider);
 }
 
 TEST_CASE("lifecycle: advertise implementation capability", "[lsp][capability]") {
-    domain::service::Lifecycle lifecycle;
-    lsp::InitializeParams      params;
-    auto                       result = lifecycle.Initialize(params);
+    application::service::Lifecycle lifecycle;
+    lsp::InitializeParams           params;
+    auto                            result = lifecycle.Initialize(params);
     REQUIRE(result.capabilities.implementationProvider);
 }
 
 TEST_CASE("lifecycle: advertise prepareRename capability", "[lsp][capability]") {
-    domain::service::Lifecycle lifecycle;
-    lsp::InitializeParams      params;
-    auto                       result   = lifecycle.Initialize(params);
-    auto                       capsJson = result.capabilities.Encode();
+    application::service::Lifecycle lifecycle;
+    lsp::InitializeParams           params;
+    auto                            result   = lifecycle.Initialize(params);
+    auto                            capsJson = result.capabilities.Encode();
     REQUIRE(capsJson.contains("renameProvider"));
     REQUIRE(capsJson["renameProvider"].is_object());
     REQUIRE(capsJson["renameProvider"]["prepareProvider"].template get<bool>());
 }
 
 TEST_CASE("lifecycle: advertise resolve providers consistently", "[lsp][capability]") {
-    domain::service::Lifecycle lifecycle;
-    lsp::InitializeParams      params;
-    auto                       result   = lifecycle.Initialize(params);
-    auto                       capsJson = result.capabilities.Encode();
+    application::service::Lifecycle lifecycle;
+    lsp::InitializeParams           params;
+    auto                            result   = lifecycle.Initialize(params);
+    auto                            capsJson = result.capabilities.Encode();
     REQUIRE(result.capabilities.completionProvider.resolveProvider);
     REQUIRE(capsJson["codeLensProvider"]["resolveProvider"].template get<bool>());
     REQUIRE(capsJson["documentLinkProvider"]["resolveProvider"].template get<bool>());
@@ -127,7 +148,7 @@ static const std::string kSrc = "digraph G {\n"
                                 "}";
 
 TEST_CASE("document symbol: top-level is Module", "[symbol]") {
-    infra::parser::TreeSitter ts;
+    infrastructure::parser::TreeSitter ts;
     auto                      tree = ts.Parse(kSrc);
     auto                      syms = ts.GetDocumentSymbols(tree.get(), kSrc);
     REQUIRE(syms.size() == 1);
@@ -136,7 +157,7 @@ TEST_CASE("document symbol: top-level is Module", "[symbol]") {
 }
 
 TEST_CASE("document symbol: node_stmt as Variable child", "[symbol]") {
-    infra::parser::TreeSitter ts;
+    infrastructure::parser::TreeSitter ts;
     auto                      tree     = ts.Parse(kSrc);
     auto                      syms     = ts.GetDocumentSymbols(tree.get(), kSrc);
     const auto               &children = syms[0].children;
@@ -150,7 +171,7 @@ TEST_CASE("document symbol: node_stmt as Variable child", "[symbol]") {
 }
 
 TEST_CASE("document symbol: subgraph as Namespace child", "[symbol]") {
-    infra::parser::TreeSitter ts;
+    infrastructure::parser::TreeSitter ts;
     auto                      tree         = ts.Parse(kSrc);
     auto                      syms         = ts.GetDocumentSymbols(tree.get(), kSrc);
     bool                      foundCluster = false;
@@ -169,7 +190,7 @@ TEST_CASE("document symbol: subgraph as Namespace child", "[symbol]") {
 }
 
 TEST_CASE("folding range: block gives region", "[folding]") {
-    infra::parser::TreeSitter ts;
+    infrastructure::parser::TreeSitter ts;
     auto                      tree   = ts.Parse(kSrc);
     auto                      ranges = ts.GetFoldingRanges(tree.get(), kSrc);
     REQUIRE(ranges.size() >= 2);
@@ -185,7 +206,7 @@ TEST_CASE("folding range: multi-line comment folding", "[folding]") {
                                     "       comment */\n"
                                     "    A -> B\n"
                                     "}";
-    infra::parser::TreeSitter ts;
+    infrastructure::parser::TreeSitter ts;
     auto                      tree       = ts.Parse(src);
     auto                      ranges     = ts.GetFoldingRanges(tree.get(), src);
     bool                      hasComment = false;
@@ -197,7 +218,7 @@ TEST_CASE("folding range: multi-line comment folding", "[folding]") {
 }
 
 TEST_CASE("selection range: returns ancestor chain", "[selection]") {
-    infra::parser::TreeSitter ts;
+    infrastructure::parser::TreeSitter ts;
     auto                      tree = ts.Parse(kSrc);
     // 第 2 行第 4 列（'A' in "    A -> B -> C"）
     auto chain = ts.GetAncestorChain(tree.get(), 2, 4);
@@ -206,7 +227,7 @@ TEST_CASE("selection range: returns ancestor chain", "[selection]") {
 }
 
 TEST_CASE("selection range: root reached at end of chain", "[selection]") {
-    infra::parser::TreeSitter ts;
+    infrastructure::parser::TreeSitter ts;
     auto                      tree  = ts.Parse(kSrc);
     auto                      chain = ts.GetAncestorChain(tree.get(), 0, 0);
     REQUIRE_FALSE(chain.empty());
@@ -218,7 +239,7 @@ TEST_CASE("selection range: root reached at end of chain", "[selection]") {
 // ── GetGraphStats 测试 ────────────────────────────────────────────────────────
 
 TEST_CASE("graph stats: type and id detected", "[stats]") {
-    infra::parser::TreeSitter ts;
+    infrastructure::parser::TreeSitter ts;
     auto                      tree  = ts.Parse(kSrc);
     auto                      stats = ts.GetGraphStats(tree.get(), kSrc);
     REQUIRE(stats.graphType == "digraph");
@@ -227,7 +248,7 @@ TEST_CASE("graph stats: type and id detected", "[stats]") {
 }
 
 TEST_CASE("graph stats: node and edge counts", "[stats]") {
-    infra::parser::TreeSitter ts;
+    infrastructure::parser::TreeSitter ts;
     // 2 node_stmt: "node [shape=box]" 和 "A [label=...]"
     // 2 edge_stmt: "A -> B -> C" 和 "E -> F"
     auto tree  = ts.Parse(kSrc);
@@ -237,7 +258,7 @@ TEST_CASE("graph stats: node and edge counts", "[stats]") {
 }
 
 TEST_CASE("graph stats: empty source gives no type", "[stats]") {
-    infra::parser::TreeSitter ts;
+    infrastructure::parser::TreeSitter ts;
     const std::string         src   = "";
     auto                      tree  = ts.Parse(src);
     auto                      stats = ts.GetGraphStats(tree.get(), src);
@@ -248,7 +269,7 @@ TEST_CASE("graph stats: empty source gives no type", "[stats]") {
 
 TEST_CASE("document link: image attribute extracted", "[link]") {
     const std::string         src = "digraph G { A [image=\"/path/to/img.png\"] }";
-    infra::parser::TreeSitter ts;
+    infrastructure::parser::TreeSitter ts;
     auto                      tree  = ts.Parse(src);
     auto                      links = ts.GetAttributeLinks(tree.get(), src);
     REQUIRE(links.size() == 1);
@@ -258,7 +279,7 @@ TEST_CASE("document link: image attribute extracted", "[link]") {
 
 TEST_CASE("document link: URL attribute extracted", "[link]") {
     const std::string         src = "digraph G { A [URL=\"https://example.com\"] }";
-    infra::parser::TreeSitter ts;
+    infrastructure::parser::TreeSitter ts;
     auto                      tree  = ts.Parse(src);
     auto                      links = ts.GetAttributeLinks(tree.get(), src);
     REQUIRE(links.size() == 1);
@@ -267,14 +288,14 @@ TEST_CASE("document link: URL attribute extracted", "[link]") {
 }
 
 TEST_CASE("document link: no links in plain graph", "[link]") {
-    infra::parser::TreeSitter ts;
+    infrastructure::parser::TreeSitter ts;
     auto                      tree  = ts.Parse(kSrc);
     auto                      links = ts.GetAttributeLinks(tree.get(), kSrc);
     REQUIRE(links.empty());
 }
 
 TEST_CASE("document link: relative image path resolves against document uri", "[link][lsp]") {
-    application::App app;
+    auto app = presentation::CreateApp();
     app.DidOpen(nlohmann::json{{"textDocument",
                                 {{"uri", "file:///tmp/project/a.dot"},
                                  {"languageId", "dot"},
@@ -291,7 +312,7 @@ TEST_CASE("document link: relative image path resolves against document uri", "[
 
 TEST_CASE("diagnostics: undirected edge in digraph is error", "[diag]") {
     const std::string         src = "digraph G { A -- B }";
-    infra::parser::TreeSitter ts;
+    infrastructure::parser::TreeSitter ts;
     auto                      tree  = ts.Parse(src);
     auto                      diags = ts.GetErrors(tree.get(), src);
     REQUIRE_FALSE(diags.empty());
@@ -300,14 +321,14 @@ TEST_CASE("diagnostics: undirected edge in digraph is error", "[diag]") {
 
 TEST_CASE("diagnostics: directed edge in undirected graph is error", "[diag]") {
     const std::string         src = "graph G { A -> B }";
-    infra::parser::TreeSitter ts;
+    infrastructure::parser::TreeSitter ts;
     auto                      tree  = ts.Parse(src);
     auto                      diags = ts.GetErrors(tree.get(), src);
     REQUIRE_FALSE(diags.empty());
 }
 
 TEST_CASE("diagnostics: valid digraph has no errors", "[diag]") {
-    infra::parser::TreeSitter ts;
+    infrastructure::parser::TreeSitter ts;
     auto                      tree  = ts.Parse(kSrc);
     auto                      diags = ts.GetErrors(tree.get(), kSrc);
     REQUIRE(diags.empty());
@@ -316,14 +337,14 @@ TEST_CASE("diagnostics: valid digraph has no errors", "[diag]") {
 // ── Document Color 测试 ───────────────────────────────────────────────────────
 
 TEST_CASE("lifecycle: advertise colorProvider capability", "[lsp][capability]") {
-    domain::service::Lifecycle lifecycle;
-    auto                       result = lifecycle.Initialize({});
+    application::service::Lifecycle lifecycle;
+    auto                            result = lifecycle.Initialize({});
     REQUIRE(result.capabilities.colorProvider);
 }
 
 TEST_CASE("document color: hex fillcolor attribute extracted", "[color]") {
     const std::string         src = "digraph G { A [fillcolor=\"#ff0000\"] }";
-    infra::parser::TreeSitter ts;
+    infrastructure::parser::TreeSitter ts;
     auto                      tree    = ts.Parse(src);
     auto                      entries = ts.GetColorAttributes(tree.get(), src);
     REQUIRE(entries.size() == 1);
@@ -340,7 +361,7 @@ TEST_CASE("document color: hex fillcolor attribute extracted", "[color]") {
 
 TEST_CASE("document color: named color attribute extracted", "[color]") {
     const std::string         src = "digraph G { A [color=lightblue] }";
-    infra::parser::TreeSitter ts;
+    infrastructure::parser::TreeSitter ts;
     auto                      tree    = ts.Parse(src);
     auto                      entries = ts.GetColorAttributes(tree.get(), src);
     REQUIRE(entries.size() == 1);
@@ -422,7 +443,7 @@ TEST_CASE("document color: presentation formats hex and preserves quoting", "[co
 }
 
 TEST_CASE("document color: no colors in plain graph", "[color]") {
-    infra::parser::TreeSitter ts;
+    infrastructure::parser::TreeSitter ts;
     auto                      tree    = ts.Parse(kSrc);
     auto                      entries = ts.GetColorAttributes(tree.get(), kSrc);
     REQUIRE(entries.empty());
@@ -431,10 +452,10 @@ TEST_CASE("document color: no colors in plain graph", "[color]") {
 // ── LSP 3.18 能力与功能测试 ──────────────────────────────────────────────
 
 TEST_CASE("lifecycle: advertise 3.18 inlineCompletion capability", "[lsp][capability][3.18]") {
-    domain::service::Lifecycle lifecycle;
-    lsp::InitializeParams      params;
-    auto                       result   = lifecycle.Initialize(params);
-    auto                       capsJson = result.capabilities.Encode();
+    application::service::Lifecycle lifecycle;
+    lsp::InitializeParams           params;
+    auto                            result   = lifecycle.Initialize(params);
+    auto                            capsJson = result.capabilities.Encode();
     REQUIRE(result.capabilities.inlineCompletionProvider);
     REQUIRE(result.capabilities.inlineCompletionWorkDoneProgress);
     REQUIRE(capsJson.contains("inlineCompletionProvider"));
@@ -443,10 +464,10 @@ TEST_CASE("lifecycle: advertise 3.18 inlineCompletion capability", "[lsp][capabi
 }
 
 TEST_CASE("lifecycle: advertise 3.18 rangesFormatting capability", "[lsp][capability][3.18]") {
-    domain::service::Lifecycle lifecycle;
-    lsp::InitializeParams      params;
-    auto                       result   = lifecycle.Initialize(params);
-    auto                       capsJson = result.capabilities.Encode();
+    application::service::Lifecycle lifecycle;
+    lsp::InitializeParams           params;
+    auto                            result   = lifecycle.Initialize(params);
+    auto                            capsJson = result.capabilities.Encode();
     REQUIRE(result.capabilities.documentRangeFormattingRangesSupport);
     REQUIRE(result.capabilities.documentRangeFormattingWorkDoneProgress);
     REQUIRE(capsJson["documentRangeFormattingProvider"].is_object());
@@ -455,10 +476,10 @@ TEST_CASE("lifecycle: advertise 3.18 rangesFormatting capability", "[lsp][capabi
 }
 
 TEST_CASE("lifecycle: advertise 3.18 workspace textDocumentContent capability", "[lsp][capability][3.18]") {
-    domain::service::Lifecycle lifecycle;
-    lsp::InitializeParams      params;
-    auto                       result   = lifecycle.Initialize(params);
-    auto                       capsJson = result.capabilities.Encode();
+    application::service::Lifecycle lifecycle;
+    lsp::InitializeParams           params;
+    auto                            result   = lifecycle.Initialize(params);
+    auto                            capsJson = result.capabilities.Encode();
     REQUIRE(capsJson.contains("workspace"));
     REQUIRE(capsJson["workspace"].contains("textDocumentContent"));
     const auto schemes = capsJson["workspace"]["textDocumentContent"]["schemes"];
@@ -467,8 +488,8 @@ TEST_CASE("lifecycle: advertise 3.18 workspace textDocumentContent capability", 
 }
 
 TEST_CASE("inline completion: extends typed prefix with attribute value", "[completion][inline][3.18]") {
-    domain::service::Language   language;
-    const std::string           src = "digraph G {\n    A [shape=ci\n}\n";
+    auto                        language = MakeLanguage();
+    const std::string           src      = "digraph G {\n    A [shape=ci\n}\n";
     lsp::InlineCompletionParams params;
     params.textDocument.uri   = "file:///tmp/test.dot";
     params.position.line      = 1;
@@ -485,10 +506,10 @@ TEST_CASE("inline completion: extends typed prefix with attribute value", "[comp
 }
 
 TEST_CASE("ranges formatting: returns edits for multiple disjoint ranges", "[formatting][ranges][3.18]") {
-    domain::service::Language language;
-    const std::string         src = "digraph G {\nA->B\nC->D\n}\n";
-    std::vector<lsp::Range>   ranges;
-    lsp::Range                r1;
+    auto                    language = MakeLanguage();
+    const std::string       src      = "digraph G {\nA->B\nC->D\n}\n";
+    std::vector<lsp::Range> ranges;
+    lsp::Range              r1;
     r1.start = {1, 0};
     r1.end   = {1, 0};
     lsp::Range r2;
@@ -496,15 +517,15 @@ TEST_CASE("ranges formatting: returns edits for multiple disjoint ranges", "[for
     r2.end   = {2, 0};
     ranges.push_back(r1);
     ranges.push_back(r2);
-    infra::formatter::FormattingOptions opts{.tabSize = 4, .insertSpaces = true};
-    auto                                edits = language.RangesFormatting(src, ranges, opts);
+    domain::value_object::FormattingOptions opts{.tabSize = 4, .insertSpaces = true};
+    auto                                    edits = language.RangesFormatting(src, ranges, opts);
     REQUIRE(edits.size() == 2);
     REQUIRE(edits[0].newText.find("A -> B") != std::string::npos);
     REQUIRE(edits[1].newText.find("C -> D") != std::string::npos);
 }
 
 TEST_CASE("textDocumentContent: returns open document content", "[lsp][content][3.18]") {
-    application::App app;
+    auto app = presentation::CreateApp();
     app.DidOpen(nlohmann::json{
         {"textDocument",
          {{"uri", "file:///tmp/a.dot"}, {"languageId", "dot"}, {"version", 1}, {"text", "digraph G {}"}}}});
@@ -516,10 +537,10 @@ TEST_CASE("textDocumentContent: returns open document content", "[lsp][content][
 // ── LSP 3.16/3.17 能力与功能测试 ──────────────────────────────────────────────
 
 TEST_CASE("lifecycle: advertise hierarchy / inlineValue / moniker capabilities", "[lsp][capability][3.16]") {
-    domain::service::Lifecycle lifecycle;
-    lsp::InitializeParams      params;
-    auto                       result   = lifecycle.Initialize(params);
-    auto                       capsJson = result.capabilities.Encode();
+    application::service::Lifecycle lifecycle;
+    lsp::InitializeParams           params;
+    auto                            result   = lifecycle.Initialize(params);
+    auto                            capsJson = result.capabilities.Encode();
     REQUIRE(result.capabilities.callHierarchyProvider);
     REQUIRE(result.capabilities.typeHierarchyProvider);
     REQUIRE(result.capabilities.inlineValueProvider);
@@ -531,10 +552,10 @@ TEST_CASE("lifecycle: advertise hierarchy / inlineValue / moniker capabilities",
 }
 
 TEST_CASE("lifecycle: advertise pull diagnostics and workspace file operations", "[lsp][capability][3.17]") {
-    domain::service::Lifecycle lifecycle;
-    lsp::InitializeParams      params;
-    auto                       result   = lifecycle.Initialize(params);
-    auto                       capsJson = result.capabilities.Encode();
+    application::service::Lifecycle lifecycle;
+    lsp::InitializeParams           params;
+    auto                            result   = lifecycle.Initialize(params);
+    auto                            capsJson = result.capabilities.Encode();
     REQUIRE(capsJson.contains("diagnosticProvider"));
     REQUIRE(capsJson["diagnosticProvider"]["workspaceDiagnostics"].template get<bool>());
     REQUIRE(capsJson.contains("workspace"));
@@ -545,17 +566,17 @@ TEST_CASE("lifecycle: advertise pull diagnostics and workspace file operations",
 }
 
 TEST_CASE("lifecycle: advertise willSave and semantic tokens delta", "[lsp][capability][3.16]") {
-    domain::service::Lifecycle lifecycle;
-    lsp::InitializeParams      params;
-    auto                       result   = lifecycle.Initialize(params);
-    auto                       capsJson = result.capabilities.Encode();
+    application::service::Lifecycle lifecycle;
+    lsp::InitializeParams           params;
+    auto                            result   = lifecycle.Initialize(params);
+    auto                            capsJson = result.capabilities.Encode();
     REQUIRE(capsJson["textDocumentSync"]["willSave"].template get<bool>());
     REQUIRE(capsJson["textDocumentSync"]["willSaveWaitUntil"].template get<bool>());
     REQUIRE(capsJson["semanticTokensProvider"]["full"]["delta"].template get<bool>());
 }
 
 TEST_CASE("semantic tokens: delta returns edits for unchanged document", "[semanticTokens][delta]") {
-    application::App app;
+    auto app = presentation::CreateApp();
     app.DidOpen(nlohmann::json{
         {"textDocument",
          {{"uri", "file:///tmp/s.dot"}, {"languageId", "dot"}, {"version", 1}, {"text", "digraph G { A -> B }"}}}});
@@ -569,7 +590,7 @@ TEST_CASE("semantic tokens: delta returns edits for unchanged document", "[seman
 }
 
 TEST_CASE("pull diagnostics: full then unchanged", "[diagnostic][3.17]") {
-    application::App app;
+    auto app = presentation::CreateApp();
     app.DidOpen(nlohmann::json{
         {"textDocument",
          {{"uri", "file:///tmp/p.dot"}, {"languageId", "dot"}, {"version", 1}, {"text", "digraph G { A ->  "}}}});
@@ -584,7 +605,7 @@ TEST_CASE("pull diagnostics: full then unchanged", "[diagnostic][3.17]") {
 }
 
 TEST_CASE("pull diagnostics: document change and reopen invalidate cached result", "[diagnostic][3.17]") {
-    application::App  app;
+    auto app = presentation::CreateApp();
     const std::string uri  = "file:///tmp/pull.dot";
     const std::string bad  = "digraph G { A -- B }";
     const std::string good = "digraph G { A -> B }";
@@ -608,7 +629,7 @@ TEST_CASE("pull diagnostics: document change and reopen invalidate cached result
 }
 
 TEST_CASE("workspace diagnostics: reports open documents", "[diagnostic][workspace]") {
-    application::App app;
+    auto app = presentation::CreateApp();
     app.DidOpen(nlohmann::json{
         {"textDocument",
          {{"uri", "file:///tmp/w.dot"}, {"languageId", "dot"}, {"version", 1}, {"text", "digraph G { A -> B }"}}}});
@@ -619,9 +640,9 @@ TEST_CASE("workspace diagnostics: reports open documents", "[diagnostic][workspa
 }
 
 TEST_CASE("inline value: reports graph stats at header", "[inlineValue][3.17]") {
-    domain::service::Language language;
-    const std::string         src = "digraph G { A -> B }";
-    lsp::Range                range;
+    auto              language = MakeLanguage();
+    const std::string src      = "digraph G { A -> B }";
+    lsp::Range        range;
     range.start = {0, 0};
     range.end   = {0, 20};
     auto values = language.InlineValues(src, range);
@@ -630,25 +651,25 @@ TEST_CASE("inline value: reports graph stats at header", "[inlineValue][3.17]") 
 }
 
 TEST_CASE("moniker: returns moniker for identifier", "[moniker][3.16]") {
-    domain::service::Language language;
-    const std::string         src      = "digraph G { A -> B }";
-    auto                      monikers = language.Monikers(0, 12, src);
+    auto              language = MakeLanguage();
+    const std::string src      = "digraph G { A -> B }";
+    auto              monikers = language.Monikers(0, 12, src);
     REQUIRE_FALSE(monikers.empty());
     REQUIRE(monikers[0].identifier == "A");
 }
 
 TEST_CASE("call hierarchy: prepare returns item for identifier", "[callHierarchy][3.16]") {
-    domain::service::Language language;
-    const std::string         src   = "digraph G { A -> B }";
-    auto                      items = language.PrepareCallHierarchy(0, 12, "file:///tmp/c.dot", src);
+    auto              language = MakeLanguage();
+    const std::string src      = "digraph G { A -> B }";
+    auto              items    = language.PrepareCallHierarchy(0, 12, "file:///tmp/c.dot", src);
     REQUIRE_FALSE(items.empty());
     REQUIRE(items[0].name == "A");
 }
 
 TEST_CASE("type hierarchy: prepare returns item for identifier", "[typeHierarchy][3.17]") {
-    domain::service::Language language;
-    const std::string         src   = "digraph G { A -> B }";
-    auto                      items = language.PrepareTypeHierarchy(0, 12, "file:///tmp/t.dot", src);
+    auto              language = MakeLanguage();
+    const std::string src      = "digraph G { A -> B }";
+    auto              items    = language.PrepareTypeHierarchy(0, 12, "file:///tmp/t.dot", src);
     REQUIRE_FALSE(items.empty());
     REQUIRE(items[0].name == "A");
 }
@@ -656,27 +677,28 @@ TEST_CASE("type hierarchy: prepare returns item for identifier", "[typeHierarchy
 // ── LSP 3.16/3.17 续：编码协商、跨文档、CodeAction ──────────────────────
 
 TEST_CASE("lifecycle: negotiate position encoding by client preference", "[lsp][encoding][3.17]") {
-    domain::service::Lifecycle lifecycle;
-    lsp::InitializeParams      params;
+    auto                            state = std::make_shared<application::service::PositionEncodingState>();
+    application::service::Lifecycle lifecycle(state);
+    lsp::InitializeParams           params;
     params.capabilities.positionEncodings = {"utf-8", "utf-16"};
     auto result                           = lifecycle.Initialize(params);
     REQUIRE(result.capabilities.positionEncoding == "utf-16");
-    REQUIRE(infra::common::NegotiatedPositionEncoding() == infra::common::PositionEncoding::Utf16);
+    REQUIRE(state->Current() == domain::value_object::PositionEncoding::Utf16);
 
     lsp::InitializeParams params2;
     params2.capabilities.positionEncodings = {"utf-8"};
     auto result2                           = lifecycle.Initialize(params2);
     REQUIRE(result2.capabilities.positionEncoding == "utf-8");
-    REQUIRE(infra::common::NegotiatedPositionEncoding() == infra::common::PositionEncoding::Utf8);
+    REQUIRE(state->Current() == domain::value_object::PositionEncoding::Utf8);
 
     // 恢复默认编码，避免影响其他用例
     lsp::InitializeParams reset;
     lifecycle.Initialize(reset);
-    REQUIRE(infra::common::NegotiatedPositionEncoding() == infra::common::PositionEncoding::Utf16);
+    REQUIRE(state->Current() == domain::value_object::PositionEncoding::Utf16);
 }
 
 TEST_CASE("references: cross-document search finds same identifier", "[references][workspace]") {
-    application::App app;
+    auto app = presentation::CreateApp();
     app.DidOpen(nlohmann::json{
         {"textDocument",
          {{"uri", "file:///tmp/r1.dot"}, {"languageId", "dot"}, {"version", 1}, {"text", "digraph G { A -> B }"}}}});
@@ -690,7 +712,7 @@ TEST_CASE("references: cross-document search finds same identifier", "[reference
 }
 
 TEST_CASE("references: includeDeclaration filters declaration location", "[references]") {
-    application::App app;
+    auto app = presentation::CreateApp();
     app.DidOpen(nlohmann::json{{"textDocument",
                                 {{"uri", "file:///tmp/refs.dot"},
                                  {"languageId", "dot"},
@@ -707,7 +729,7 @@ TEST_CASE("references: includeDeclaration filters declaration location", "[refer
 }
 
 TEST_CASE("rename: cross-document edits target same identifier", "[rename][workspace]") {
-    application::App app;
+    auto app = presentation::CreateApp();
     app.DidOpen(nlohmann::json{
         {"textDocument",
          {{"uri", "file:///tmp/r1.dot"}, {"languageId", "dot"}, {"version", 1}, {"text", "digraph G { A -> B }"}}}});
@@ -724,7 +746,7 @@ TEST_CASE("rename: cross-document edits target same identifier", "[rename][works
 }
 
 TEST_CASE("code action: offers quickfix for wrong edge direction", "[codeAction][3.16]") {
-    application::App app;
+    auto app = presentation::CreateApp();
     app.DidOpen(nlohmann::json{
         {"textDocument",
          {{"uri", "file:///tmp/ca.dot"}, {"languageId", "dot"}, {"version", 1}, {"text", "digraph G { A -- B }"}}}});
@@ -744,7 +766,7 @@ TEST_CASE("code action: offers quickfix for wrong edge direction", "[codeAction]
 }
 
 TEST_CASE("code action: context.only filters action kinds", "[codeAction][3.16]") {
-    application::App app;
+    auto app = presentation::CreateApp();
     app.DidOpen(nlohmann::json{
         {"textDocument",
          {{"uri", "file:///tmp/ca.dot"}, {"languageId", "dot"}, {"version", 1}, {"text", "digraph G { A -- B }"}}}});
@@ -775,15 +797,15 @@ TEST_CASE("code action: context.only filters action kinds", "[codeAction][3.16]"
 // ── Call / Type Hierarchy 真实数据 + inlayHint resolve ──────────────────────
 
 TEST_CASE("inlay hint: resolve capability advertised", "[lsp][capability][3.17]") {
-    domain::service::Lifecycle lifecycle;
-    lsp::InitializeParams      params;
-    auto                       result   = lifecycle.Initialize(params);
-    auto                       capsJson = result.capabilities.Encode();
+    application::service::Lifecycle lifecycle;
+    lsp::InitializeParams           params;
+    auto                            result   = lifecycle.Initialize(params);
+    auto                            capsJson = result.capabilities.Encode();
     REQUIRE(capsJson["inlayHintProvider"]["resolveProvider"].template get<bool>());
 }
 
 TEST_CASE("call hierarchy: incoming and outgoing edges", "[callHierarchy][3.16]") {
-    application::App app;
+    auto app = presentation::CreateApp();
     app.DidOpen(nlohmann::json{{"textDocument",
                                 {{"uri", "file:///tmp/ch.dot"},
                                  {"languageId", "dot"},
@@ -807,7 +829,7 @@ TEST_CASE("call hierarchy: incoming and outgoing edges", "[callHierarchy][3.16]"
 }
 
 TEST_CASE("type hierarchy: subgraph nesting yields supertypes/subtypes", "[typeHierarchy][3.17]") {
-    application::App  app;
+    auto app = presentation::CreateApp();
     const std::string text = "digraph G {\n"
                              "  subgraph cluster_outer {\n"
                              "    subgraph cluster_inner {\n"
@@ -842,14 +864,14 @@ TEST_CASE("type hierarchy: subgraph nesting yields supertypes/subtypes", "[typeH
 }
 
 TEST_CASE("completion item resolve: enriches documentation", "[completion][resolve]") {
-    application::App app;
+    auto app = presentation::CreateApp();
     auto             resolved = app.Resolve(nlohmann::json{{"label", "shape"}});
     REQUIRE(resolved.contains("documentation"));
     REQUIRE_FALSE(resolved["documentation"].template get<std::string>().empty());
 }
 
 TEST_CASE("workspace file operations: rename and delete update open documents", "[workspace][files]") {
-    application::App app;
+    auto app = presentation::CreateApp();
     app.DidOpen(nlohmann::json{
         {"textDocument",
          {{"uri", "file:///tmp/dot-ls-old.dot"}, {"languageId", "dot"}, {"version", 1}, {"text", "digraph G {}"}}}});
@@ -866,15 +888,15 @@ TEST_CASE("workspace file operations: rename and delete update open documents", 
 }
 
 TEST_CASE("lifecycle: diagnosticProvider advertises workDoneProgress", "[lsp][capability][3.17]") {
-    domain::service::Lifecycle lifecycle;
-    lsp::InitializeParams      params;
-    auto                       result   = lifecycle.Initialize(params);
-    auto                       capsJson = result.capabilities.Encode();
+    application::service::Lifecycle lifecycle;
+    lsp::InitializeParams           params;
+    auto                            result   = lifecycle.Initialize(params);
+    auto                            capsJson = result.capabilities.Encode();
     REQUIRE(capsJson["diagnosticProvider"]["workDoneProgress"].template get<bool>());
 }
 
 TEST_CASE("willSaveWaitUntil: returns formatting edits for open document", "[willSave][3.16]") {
-    application::App app;
+    auto app = presentation::CreateApp();
     app.DidOpen(nlohmann::json{
         {"textDocument",
          {{"uri", "file:///tmp/ws.dot"}, {"languageId", "dot"}, {"version", 1}, {"text", "digraph G { A -> B }"}}}});
@@ -886,7 +908,7 @@ TEST_CASE("willSaveWaitUntil: returns formatting edits for open document", "[wil
 }
 
 TEST_CASE("willRenameFiles: updates image links referencing renamed file", "[workspace][renameFiles]") {
-    application::App app;
+    auto app = presentation::CreateApp();
     app.DidOpen(nlohmann::json{{"textDocument",
                                 {{"uri", "file:///tmp/a.dot"},
                                  {"languageId", "dot"},
@@ -913,17 +935,17 @@ TEST_CASE("client capabilities: decode workspace configuration flag", "[lsp][cap
 }
 
 TEST_CASE("lifecycle: advertise workspaceSymbolProvider resolveSupport", "[lsp][capability]") {
-    domain::service::Lifecycle lifecycle;
-    lsp::InitializeParams      params;
-    auto                       result   = lifecycle.Initialize(params);
-    auto                       capsJson = result.capabilities.Encode();
+    application::service::Lifecycle lifecycle;
+    lsp::InitializeParams           params;
+    auto                            result   = lifecycle.Initialize(params);
+    auto                            capsJson = result.capabilities.Encode();
     REQUIRE(capsJson["workspaceSymbolProvider"]["resolveSupport"]["properties"].is_array());
     REQUIRE(capsJson["workspaceSymbolProvider"]["resolveSupport"]["properties"][0].template get<std::string>()
             == "location");
 }
 
 TEST_CASE("settings: apply formatting options used by willSaveWaitUntil", "[settings][willSave]") {
-    application::App app;
+    auto app = presentation::CreateApp();
     app.ApplySettings(nlohmann::json{{"formatting", {{"tabSize", 2}, {"insertSpaces", false}}}});
     app.DidOpen(nlohmann::json{
         {"textDocument",
@@ -972,7 +994,7 @@ TEST_CASE("document symbol: respects hierarchicalDocumentSymbolSupport", "[symbo
     const std::string uri = "file:///tmp/sym.dot";
     const std::string src = "digraph G { A -> B }";
     {
-        application::App app;
+        auto app = presentation::CreateApp();
         app.Initialize(nlohmann::json{{"capabilities", nlohmann::json::object()}});
         app.DidOpen(
             nlohmann::json{{"textDocument", {{"uri", uri}, {"languageId", "dot"}, {"version", 1}, {"text", src}}}});
@@ -984,7 +1006,7 @@ TEST_CASE("document symbol: respects hierarchicalDocumentSymbolSupport", "[symbo
         REQUIRE_FALSE(syms[0].contains("selectionRange"));
     }
     {
-        application::App app;
+        auto app = presentation::CreateApp();
         app.Initialize(nlohmann::json{
             {"capabilities", {{"textDocument", {{"documentSymbol", {{"hierarchicalDocumentSymbolSupport", true}}}}}}}});
         app.DidOpen(
@@ -1001,7 +1023,7 @@ TEST_CASE("hover: respects client contentFormat", "[hover][lsp]") {
     const std::string uri = "file:///tmp/hover.dot";
     const std::string src = "digraph G { A -> B }";
     {
-        application::App app;
+        auto app = presentation::CreateApp();
         app.Initialize(nlohmann::json{
             {"capabilities",
              {{"textDocument", {{"hover", {{"contentFormat", nlohmann::json::array({"plaintext"})}}}}}}}});
@@ -1014,7 +1036,7 @@ TEST_CASE("hover: respects client contentFormat", "[hover][lsp]") {
         REQUIRE(hover["contents"]["value"].template get<std::string>().find("**") == std::string::npos);
     }
     {
-        application::App app;
+        auto app = presentation::CreateApp();
         app.Initialize(nlohmann::json{
             {"capabilities",
              {{"textDocument", {{"hover", {{"contentFormat", nlohmann::json::array({"markdown"})}}}}}}}});
@@ -1029,11 +1051,11 @@ TEST_CASE("hover: respects client contentFormat", "[hover][lsp]") {
 }
 
 TEST_CASE("formatter: honors trimTrailingWhitespace and insertFinalNewline", "[formatter]") {
-    const std::string                   src = "digraph G {\n// hello   \nA -> B\n}";
-    infra::formatter::FormattingOptions opts;
+    const std::string                       src = "digraph G {\n// hello   \nA -> B\n}";
+    domain::value_object::FormattingOptions opts;
     opts.trimTrailingWhitespace = true;
     opts.insertFinalNewline     = false;
-    auto result                 = infra::formatter::DotFormatter::Format(src, opts);
+    auto result                 = infrastructure::formatter::DotFormatter::Format(src, opts);
     REQUIRE_FALSE(result.empty());
     REQUIRE(result.find("hello   ") == std::string::npos);
     REQUIRE(result.find("hello") != std::string::npos);
@@ -1041,7 +1063,7 @@ TEST_CASE("formatter: honors trimTrailingWhitespace and insertFinalNewline", "[f
 }
 
 TEST_CASE("formatting: applies request formatting options", "[formatting][lsp]") {
-    application::App  app;
+    auto app = presentation::CreateApp();
     const std::string uri = "file:///tmp/fmt.dot";
     app.DidOpen(nlohmann::json{
         {"textDocument",
@@ -1063,7 +1085,7 @@ TEST_CASE("formatting: applies request formatting options", "[formatting][lsp]")
 }
 
 TEST_CASE("settings: apply trim and final newline options", "[settings]") {
-    application::App app;
+    auto app = presentation::CreateApp();
     app.ApplySettings(nlohmann::json{{"formatting", {{"insertFinalNewline", false}}}});
     app.DidOpen(nlohmann::json{
         {"textDocument",
@@ -1091,11 +1113,11 @@ TEST_CASE("workspace: indexes workspace folder files and handles file events", "
         std::ofstream out(dir / "b.dot");
         out << "digraph B {\n  X\n  Z\n}\n";
     }
-    const std::string dirUri = infra::common::PathToFileUri(dir);
-    const std::string aUri   = infra::common::PathToFileUri((dir / "a.dot").lexically_normal());
-    const std::string bUri   = infra::common::PathToFileUri((dir / "b.dot").lexically_normal());
+    const std::string dirUri = infrastructure::common::PathToFileUri(dir);
+    const std::string aUri   = infrastructure::common::PathToFileUri((dir / "a.dot").lexically_normal());
+    const std::string bUri   = infrastructure::common::PathToFileUri((dir / "b.dot").lexically_normal());
 
-    application::App app;
+    auto app = presentation::CreateApp();
     app.Initialize(nlohmann::json{{"capabilities", nlohmann::json::object()},
                                   {"workspaceFolders", nlohmann::json::array({{{"uri", dirUri}, {"name", "ws"}}})}});
 
@@ -1145,7 +1167,7 @@ TEST_CASE("workspace: indexes workspace folder files and handles file events", "
         std::ofstream out(dir / "c.dot");
         out << "digraph C {\n  NEWNODE\n}\n";
     }
-    const std::string cUri = infra::common::PathToFileUri((dir / "c.dot").lexically_normal());
+    const std::string cUri = infrastructure::common::PathToFileUri((dir / "c.dot").lexically_normal());
     app.DidCreateFiles(nlohmann::json{{"files", nlohmann::json::array({{{"uri", cUri}}})}});
     REQUIRE(countName(app.WorkspaceSymbol(nlohmann::json{{"query", "NEWNODE"}}), "NEWNODE") == 1);
     fs::remove(dir / "c.dot", ec);
@@ -1165,8 +1187,8 @@ TEST_CASE("workspace: didChangeWorkspaceFolders adds and removes folders", "[wor
         std::ofstream out(dir / "f.dot");
         out << "digraph F {\n  FOLDER_NODE\n}\n";
     }
-    const std::string dirUri = infra::common::PathToFileUri(dir);
-    application::App  app;
+    const std::string dirUri = infrastructure::common::PathToFileUri(dir);
+    auto app = presentation::CreateApp();
     app.Initialize(nlohmann::json{{"capabilities", nlohmann::json::object()}});
     REQUIRE(app.WorkspaceSymbol(nlohmann::json{{"query", "FOLDER_NODE"}}).empty());
 
@@ -1192,7 +1214,7 @@ TEST_CASE("client capabilities: decode workspaceFolders support", "[lsp][capabil
 }
 
 TEST_CASE("diagnostics: push notification includes document version", "[diagnostic][lsp]") {
-    application::App app;
+    auto app = presentation::CreateApp();
     app.DidOpen(nlohmann::json{
         {"textDocument",
          {{"uri", "file:///tmp/ver.dot"}, {"languageId", "dot"}, {"version", 7}, {"text", "digraph G { A -- B }"}}}});
@@ -1236,13 +1258,13 @@ TEST_CASE("client capabilities: decode pull diagnostics and applyEdit", "[lsp][c
 }
 
 TEST_CASE("willSave: notification handler accepts params", "[willSave][3.16]") {
-    application::App app;
+    auto app = presentation::CreateApp();
     auto result = app.WillSave(nlohmann::json{{"textDocument", {{"uri", "file:///tmp/ws.dot"}}}, {"reason", 1}});
     REQUIRE(result.is_object());
 }
 
 TEST_CASE("workspace symbol resolve: fills missing location range from data", "[workspace][symbol]") {
-    application::App app;
+    auto app = presentation::CreateApp();
     auto             resolved = app.WorkspaceSymbolResolve(nlohmann::json{
                     {"name", "X"},
                     {"kind", 13},
@@ -1259,7 +1281,7 @@ TEST_CASE("client capabilities: decode completion snippet support", "[lsp][capab
 }
 
 TEST_CASE("completion: downgrades snippets when client does not support them", "[completion][lsp]") {
-    application::App app;
+    auto app = presentation::CreateApp();
     app.Initialize(nlohmann::json{
         {"capabilities", {{"textDocument", {{"completion", {{"completionItem", {{"snippetSupport", false}}}}}}}}}});
     auto list = app.Completion(nlohmann::json{{"textDocument", {{"uri", "file:///tmp/c.dot"}}},
@@ -1280,7 +1302,7 @@ TEST_CASE("completion: downgrades snippets when client does not support them", "
 }
 
 TEST_CASE("completion: keeps snippets when client supports them", "[completion][lsp]") {
-    application::App app;
+    auto app = presentation::CreateApp();
     app.Initialize(nlohmann::json{
         {"capabilities", {{"textDocument", {{"completion", {{"completionItem", {{"snippetSupport", true}}}}}}}}}});
     auto list = app.Completion(nlohmann::json{{"textDocument", {{"uri", "file:///tmp/c.dot"}}},
@@ -1360,7 +1382,7 @@ TEST_CASE("completion item: encodes extended fields", "[completion]") {
 }
 
 TEST_CASE("workspace file operations: willCreateFiles / willDeleteFiles decode params", "[workspace][files]") {
-    application::App app;
+    auto app = presentation::CreateApp();
     auto             created
         = app.WillCreateFiles(nlohmann::json{{"files", nlohmann::json::array({{{"uri", "file:///tmp/new.dot"}}})}});
     REQUIRE(created.is_null());
@@ -1377,7 +1399,7 @@ TEST_CASE("client capabilities: decode codeActionLiteralSupport", "[lsp][capabil
 }
 
 TEST_CASE("code action: falls back to commands for legacy clients", "[codeAction][lsp]") {
-    application::App app;
+    auto app = presentation::CreateApp();
     app.Initialize(nlohmann::json{{"capabilities", nlohmann::json::object()}});
     app.DidOpen(nlohmann::json{{"textDocument",
                                 {{"uri", "file:///tmp/ca-legacy.dot"},
@@ -1400,7 +1422,7 @@ TEST_CASE("code action: falls back to commands for legacy clients", "[codeAction
 }
 
 TEST_CASE("code action: returns literals when client supports them", "[codeAction][lsp]") {
-    application::App app;
+    auto app = presentation::CreateApp();
     app.Initialize(nlohmann::json{
         {"capabilities",
          {{"textDocument", {{"codeAction", {{"codeActionLiteralSupport", nlohmann::json::object()}}}}}}}});
@@ -1423,7 +1445,7 @@ TEST_CASE("code action: returns literals when client supports them", "[codeActio
 }
 
 TEST_CASE("executeCommand: dot-ls.applyEdit returns workspace edit payload", "[executeCommand][lsp]") {
-    application::App app;
+    auto app = presentation::CreateApp();
     auto             result = app.ExecuteCommand(
         nlohmann::json{{"command", "dot-ls.applyEdit"},
                                    {"arguments", nlohmann::json::array({nlohmann::json{{"changes", nlohmann::json::object()}}})}});
@@ -1433,16 +1455,16 @@ TEST_CASE("executeCommand: dot-ls.applyEdit returns workspace edit payload", "[e
 }
 
 TEST_CASE("lifecycle: advertise completion labelDetailsSupport", "[lsp][capability]") {
-    domain::service::Lifecycle lifecycle;
-    lsp::InitializeParams      params;
-    auto                       result   = lifecycle.Initialize(params);
-    auto                       capsJson = result.capabilities.Encode();
+    application::service::Lifecycle lifecycle;
+    lsp::InitializeParams           params;
+    auto                            result   = lifecycle.Initialize(params);
+    auto                            capsJson = result.capabilities.Encode();
     REQUIRE(result.capabilities.completionProvider.labelDetailsSupport);
     REQUIRE(capsJson["completionProvider"]["completionItem"]["labelDetailsSupport"].template get<bool>());
 }
 
 TEST_CASE("workspace/willDeleteFiles removes image attributes referencing deleted file", "[workspace][deleteFiles]") {
-    application::App  app;
+    auto app = presentation::CreateApp();
     const std::string uri = "file:///tmp/proj/a.dot";
     app.DidOpen(nlohmann::json{{"textDocument",
                                 {{"uri", uri},
@@ -1474,7 +1496,7 @@ TEST_CASE("client capabilities: decode workspace symbol resolveSupport", "[lsp][
 }
 
 TEST_CASE("workspace symbol: lazily resolves location when supported", "[workspace][symbol][lsp]") {
-    application::App app;
+    auto app = presentation::CreateApp();
     app.Initialize(nlohmann::json{
         {"capabilities",
          {{"workspace", {{"symbol", {{"resolveSupport", {{"properties", nlohmann::json::array({"location"})}}}}}}}}}});
@@ -1500,7 +1522,7 @@ TEST_CASE("workspace symbol: lazily resolves location when supported", "[workspa
 }
 
 TEST_CASE("call hierarchy: incoming calls aggregate across workspace documents", "[callHierarchy][workspace]") {
-    application::App  app;
+    auto app = presentation::CreateApp();
     const std::string uriA = "file:///tmp/ch-a.dot";
     const std::string uriB = "file:///tmp/ch-b.dot";
     app.DidOpen(nlohmann::json{
@@ -1531,7 +1553,7 @@ TEST_CASE("workspace: rootPath fallback indexes files", "[workspace][index]") {
         std::ofstream out(dir / "root.dot");
         out << "digraph R {\n  ROOT_NODE\n}\n";
     }
-    application::App app;
+    auto app = presentation::CreateApp();
     app.Initialize(nlohmann::json{{"capabilities", nlohmann::json::object()}, {"rootPath", dir.string()}});
     bool found = false;
     for (const auto &s : app.WorkspaceSymbol(nlohmann::json{{"query", "ROOT_NODE"}})) {
@@ -1543,7 +1565,7 @@ TEST_CASE("workspace: rootPath fallback indexes files", "[workspace][index]") {
 }
 
 TEST_CASE("call hierarchy: outgoing calls aggregate across workspace documents", "[callHierarchy][workspace]") {
-    application::App  app;
+    auto app = presentation::CreateApp();
     const std::string uriA = "file:///tmp/cho-a.dot";
     const std::string uriB = "file:///tmp/cho-b.dot";
     app.DidOpen(nlohmann::json{
@@ -1581,9 +1603,9 @@ TEST_CASE("workspace: incremental folder updates preserve other folders", "[work
         std::ofstream out(dir2 / "two.dot");
         out << "digraph Two {\n  TWO_NODE\n}\n";
     }
-    const std::string uri1 = infra::common::PathToFileUri(dir1);
-    const std::string uri2 = infra::common::PathToFileUri(dir2);
-    application::App  app;
+    const std::string uri1 = infrastructure::common::PathToFileUri(dir1);
+    const std::string uri2 = infrastructure::common::PathToFileUri(dir2);
+    auto app = presentation::CreateApp();
     app.Initialize(nlohmann::json{{"capabilities", nlohmann::json::object()},
                                   {"workspaceFolders", nlohmann::json::array({{{"uri", uri1}, {"name", "one"}}})}});
     auto hasName = [&](const std::string &name) {
@@ -1651,9 +1673,9 @@ TEST_CASE("workspace/willDeleteFiles removes image links under deleted directory
         std::ofstream out(dir / "img" / "pic.png");
         out << "x";
     }
-    const std::string docUri    = infra::common::PathToFileUri((dir / "a.dot").lexically_normal());
-    const std::string imgDirUri = infra::common::PathToFileUri((dir / "img").lexically_normal());
-    application::App  app;
+    const std::string docUri    = infrastructure::common::PathToFileUri((dir / "a.dot").lexically_normal());
+    const std::string imgDirUri = infrastructure::common::PathToFileUri((dir / "img").lexically_normal());
+    auto app = presentation::CreateApp();
     app.DidOpen(nlohmann::json{{"textDocument",
                                 {{"uri", docUri},
                                  {"languageId", "dot"},
@@ -1676,8 +1698,8 @@ TEST_CASE("workspace: refresh detects changed file content", "[workspace][index]
         std::ofstream out(dir / "cache.dot");
         out << "digraph C {\n  OLD_NODE\n}\n";
     }
-    const std::string dirUri = infra::common::PathToFileUri(dir);
-    application::App  app;
+    const std::string dirUri = infrastructure::common::PathToFileUri(dir);
+    auto app = presentation::CreateApp();
     app.Initialize(nlohmann::json{{"capabilities", nlohmann::json::object()},
                                   {"workspaceFolders", nlohmann::json::array({{{"uri", dirUri}, {"name", "ws"}}})}});
     auto hasName = [&](const std::string &name) {
@@ -1698,8 +1720,8 @@ TEST_CASE("workspace: refresh detects changed file content", "[workspace][index]
 }
 
 TEST_CASE("semantic tokens: range filters tokens before start column", "[semanticTokens]") {
-    domain::service::Language language;
-    lsp::Range                range;
+    auto       language = MakeLanguage();
+    lsp::Range range;
     range.start.line      = 0;
     range.start.character = 12;
     range.end.line        = 0;
@@ -1731,7 +1753,7 @@ TEST_CASE("client capabilities: decode 3.18 inlineCompletion / textDocumentConte
 }
 
 TEST_CASE("textDocumentContent: respects supported uri schemes", "[lsp][content][3.18]") {
-    application::App app;
+    auto app = presentation::CreateApp();
     app.DidOpen(nlohmann::json{
         {"textDocument",
          {{"uri", "untitled:Untitled-1"}, {"languageId", "dot"}, {"version", 1}, {"text", "digraph G {}"}}}});
@@ -1743,18 +1765,34 @@ TEST_CASE("textDocumentContent: respects supported uri schemes", "[lsp][content]
     REQUIRE(unsupported.is_null());
 }
 
+TEST_CASE("workspace symbol: query is case-insensitive", "[workspace][symbol]") {
+    auto app = presentation::CreateApp();
+    app.DidOpen(nlohmann::json{{"textDocument",
+                                {{"uri", "file:///tmp/ws-case.dot"},
+                                 {"languageId", "dot"},
+                                 {"version", 1},
+                                 {"text", "digraph G {\n  CAMEL_NODE\n}\n"}}}});
+    auto syms  = app.WorkspaceSymbol(nlohmann::json{{"query", "camel_node"}});
+    bool found = false;
+    for (const auto &s : syms) {
+        if (s["name"].template get<std::string>() == "CAMEL_NODE")
+            found = true;
+    }
+    REQUIRE(found);
+}
+
 TEST_CASE("cancel registry: marks current and pending requests", "[cancel]") {
-    infra::common::BeginRequest("i:1");
-    REQUIRE_FALSE(infra::common::IsCanceled());
-    infra::common::CancelRequest("i:1");
-    REQUIRE(infra::common::IsCanceled());
-    infra::common::EndRequest();
-    REQUIRE_FALSE(infra::common::IsCanceled());
+    infrastructure::common::BeginRequest("i:1");
+    REQUIRE_FALSE(infrastructure::common::IsCanceled());
+    infrastructure::common::CancelRequest("i:1");
+    REQUIRE(infrastructure::common::IsCanceled());
+    infrastructure::common::EndRequest();
+    REQUIRE_FALSE(infrastructure::common::IsCanceled());
 
     // 取消先于请求开始到达
-    infra::common::CancelRequest("s:2");
-    infra::common::BeginRequest("s:2");
-    REQUIRE(infra::common::IsCanceled());
-    infra::common::EndRequest();
-    REQUIRE_FALSE(infra::common::IsCanceled());
+    infrastructure::common::CancelRequest("s:2");
+    infrastructure::common::BeginRequest("s:2");
+    REQUIRE(infrastructure::common::IsCanceled());
+    infrastructure::common::EndRequest();
+    REQUIRE_FALSE(infrastructure::common::IsCanceled());
 }

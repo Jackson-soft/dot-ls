@@ -1,5 +1,6 @@
-#include "infra/config/boot.hpp"
-#include "interface/server.hpp"
+#include "application/service/server_info.hpp"
+#include "infrastructure/config/boot.hpp"
+#include "presentation/server.hpp"
 
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
@@ -34,20 +35,20 @@ auto main(int argc, char **argv) -> int {
         return EXIT_SUCCESS;
     }
     if (vm.contains("version")) {
-        std::print("{}\n", infra::config::Version);
+        std::print("{}\n", application::service::ServerVersion);
         return EXIT_SUCCESS;
     }
 
     SET_BINARY_MODE();
 
-    if (!infra::config::Boot()) {
+    if (!infrastructure::config::Boot()) {
         return EXIT_FAILURE;
     }
 
     uranus::utils::LogHelper::Instance().Info("server start");
 
     boost::asio::io_context io;
-    interface::Server       server(io);
+    presentation::Server       server(io);
     boost::asio::co_spawn(io, server.Run(), boost::asio::detached);
     io.run();
 
